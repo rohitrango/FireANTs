@@ -54,6 +54,7 @@ def MGH_preprocessor(segmentation: torch.Tensor):
 parser = argparse.ArgumentParser("Test IBSR dataset")
 parser.add_argument('--algo', type=str, required=True, help='algorithm to use (greedy, syn)')
 parser.add_argument('--device', type=str, required=True, help='device to use (cpu, cuda)')
+parser.add_argument('--smoke-pairs', type=int, default=None, help='opt-in: only register the first N pairs (smoke test). Default: all pairs')
 
 if __name__ == '__main__':
     args = parser.parse_args()
@@ -61,9 +62,7 @@ if __name__ == '__main__':
     device = args.device
     if device == 'cpu':
         torch.set_num_threads(32)
-        max_samples = 10
-    else:
-        max_samples = np.inf
+    max_samples = args.smoke_pairs if args.smoke_pairs is not None else np.inf
     print("Using {} algorithm".format(args.algo))
     loss_type = "fusedcc" if args.device == "cuda" else "cc"
     print("Loss type: {}, device: {}".format(loss_type, device))

@@ -16,6 +16,16 @@ The test suite is organized into several files:
 
 The test suite uses synthetic test data created on-the-fly for most tests. For file-based tests, images are temporarily saved to the `test_data` directory.
 
+### OASIS data (deformable, moments, rigid and affine tests)
+
+Some tests (`test_deformable_registration`, `test_optimizer_comparison`, `test_basic_registration`, `test_legacy_vs_quart_rigid`, `test_precision_and_multiscale`, `test_fusedops_gridsample_genericlabel`) need real brain MRIs and segmentations from the OASIS-1 dataset (neurite-OASIS release, Hoopes et al., 2022). The images are **not** part of this repository: they may only be used under the [OASIS Data Use Agreement](https://sites.wustl.edu/oasisbrains/home/access).
+
+- On first use, `tests/conftest.py` (fixture `oasis_test_data`) streams the neurite-OASIS archive from the Hugging Face dataset `DalcaLab/neurite-oasis` (public, ~7 GB read, 6 files kept) into `~/.cache/fireants-tests/neurite-oasis` (set `XDG_CACHE_HOME` to move it) and copies them to `tests/test_data/` (git-ignored). The tests are skipped if the download fails.
+- Set `FIREANTS_TEST_OASIS_DIR=/path/to/neurite-OASIS` (a directory containing `OASIS_OAS1_*_MR1/aligned_norm.nii.gz`, `aligned_seg35.nii.gz`) to use an existing copy and skip the download.
+- Subjects used: `OASIS_OAS1_0439_MR1` (fixed) and `OASIS_OAS1_0438_MR1` (moving) for the deformable tests (Learn2Reg OASIS validation images 396 and 395), `OASIS_OAS1_0168_MR1` for the moments / rigid / affine tests (rotated and affine moving images are generated from it).
+- If you use these data, cite: Marcus et al., *Open Access Series of Imaging Studies (OASIS): Cross-Sectional MRI Data in Young, Middle Aged, Nondemented, and Demented Older Adults*, J Cogn Neurosci 2007; Hoopes et al., *Learning the Effect of Registration Hyperparameters with HyperMorph*, MELBA 2022.
+- The two `test_transform_consistency` tests per method need the ANTs binary `antsApplyTransforms` on `PATH`.
+
 ## Running Tests
 
 ### Prerequisites

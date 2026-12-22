@@ -174,6 +174,7 @@ __global__ void mutual_information_histogram_bwd_kernel_basic(
         opmath_t wjsum = shared_prob_pb[threadIdx.x - bin_idx];
         opmath_t wiprimesum = shared_grad_pa[threadIdx.x - bin_idx];
         opmath_t wjprimesum = shared_grad_pb[threadIdx.x - bin_idx];
+        __syncthreads();  // every thread must read the sums before bin 0 overwrites those slots below
         // set pa = w/wsum
         shared_prob_pa[threadIdx.x] = wi / wisum;
         shared_prob_pb[threadIdx.x] = wj / wjsum;

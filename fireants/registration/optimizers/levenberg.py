@@ -130,6 +130,7 @@ class WarpLevenbergMarquardt:
         self.lambda_init = lambda_init
         # last loss to change lambda if needed
         self.last_loss = None
+        self.gradmax = None   # largest gradient of each image at the start of a scale
         self.lambda_increase_factor = lambda_increase_factor
         self.lambda_decrease_factor = lambda_decrease_factor
         self.tile_size = tile_size if isinstance(tile_size, (float, tuple)) else [tile_size] * self.n_dims
@@ -174,8 +175,9 @@ class WarpLevenbergMarquardt:
         # set new half resolution
         self.half_resolution = 1.0/(max(warp.shape[1:-1]) - 1)
         self.initialize_grid(size, grid_copy=grid_copy)
-        # reset last loss for new scale
+        # reset last loss and gradient reference for new scale
         self.last_loss = None
+        self.gradmax = None
     
     def initialize_grid(self, size, grid_copy=None):
         ''' initialize the grid (so that we can use it independent of the grid elsewhere) '''
@@ -235,6 +237,13 @@ class WarpLevenbergMarquardt:
             grad.add_(self.warp.data, alpha=self.weight_decay)
         # compute moments
         self.step_t += 1
+
+        # lambda damps relative to the largest gradient of each image at the start of the scale, so that it holds whatever
+        # the constants the gradient carries, and the steps still shrink as the gradient does
+        if self.gradmax is None or not self.gradmax.all():  # an image that has no gradient yet takes its reference later
+            gradmax = grad.norm(p=2, dim=-1).flatten(1).amax(1).reshape(-1, *([1])*(self.n_dims+1))
+            self.gradmax = gradmax if self.gradmax is None else torch.where(self.gradmax > 0, self.gradmax, gradmax)
+        grad.div_(self.gradmax + (self.gradmax == 0))
 
         # compute damped hessian
         self.compute_lambda_init_if_auto(grad)

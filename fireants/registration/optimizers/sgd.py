@@ -18,6 +18,7 @@ import torch
 from torch.nn import functional as F
 from fireants.utils.imageutils import jacobian as jacobian_fn
 from fireants.interpolator import fireants_interpolator
+from fireants.registration.distributed import parallel_state
 from fireants.registration.optimizers.adam import _get_smoothing_wrapper, compose_n_warps
 import logging
 logger = logging.getLogger(__name__)
@@ -64,7 +65,7 @@ class WarpSGD:
         self.nesterov = nesterov
         self.multiply_jacobian = multiply_jacobian
         self.compose_n = compose_n
-        self.scaledown = scaledown   # if true, the scale the gradient even if norm is below 1
+        self.scaledown = scaledown   # if true, normalize each voxel's gradient by its own norm, not by the image's largest
         self.velocity = torch.zeros_like(warp, dtype=dtype) if momentum > 0 else None
         self.permute_imgtov = (0, *range(2, self.n_dims+2), 1)  # [N, HWD, dims] -> [N, HWD, dims] -> [N, dims, HWD]
         self.permute_vtoimg = (0, self.n_dims+1, *range(1, self.n_dims+1))  # [N, dims, HWD] -> [N, HWD, dims]
@@ -161,12 +162,13 @@ class WarpSGD:
         # gradmax[gradmax < gradmean] = gradmean[gradmax < gradmean]
 
         ## renormalize and update warp
-        # gradmax = self.eps + grad.norm(p=2, dim=-1, keepdim=True).flatten(1).max(1).values
-        # gradmax = gradmax.reshape(-1, *([1])*(self.n_dims+1))
-        # if scaledown is "True", then we scale down even if the norm is below 1, otherwise we only divide the ones where the norm
-        # is greater than 1
+        # if scaledown is "True", every voxel moves by the learning rate (in voxels); otherwise the voxel with the largest
+        # gradient of its image does, and the others in proportion, whatever the scale of the gradient
         if not self.scaledown:
-            gradmax = torch.clamp(gradmax, min=1)
+            gradmax = gradmax.flatten(1).amax(1)  # [B,]
+            if parallel_state.is_initialized():  # the shards of an image share its maximum
+                parallel_state.all_reduce_across_gp_ranks(gradmax, op=torch.distributed.ReduceOp.MAX)
+            gradmax = gradmax.reshape(-1, *([1])*(self.n_dims+1))
         # grad = grad / gradmax * self.half_resolution   # norm is now 0.5r
         grad.div_(gradmax).mul_(self.half_resolution)
         # multiply by learning rate

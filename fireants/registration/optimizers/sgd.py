@@ -162,8 +162,8 @@ class WarpSGD:
         # gradmax[gradmax < gradmean] = gradmean[gradmax < gradmean]
 
         ## renormalize and update warp
-        # if scaledown is "True", every voxel moves by the learning rate (in voxels); otherwise the voxel with the largest
-        # gradient of its image does, and the others in proportion, whatever the scale of the gradient
+        # if scaledown is "True", every voxel moves by the learning rate (in half voxels, composed compose_n times); otherwise
+        # the voxel with the largest gradient of its image does, and the others in proportion, whatever the gradient's scale
         if not self.scaledown:
             gradmax = gradmax.flatten(1).amax(1)  # [B,]
             if parallel_state.is_initialized():  # the shards of an image share its maximum

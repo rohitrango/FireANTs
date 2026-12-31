@@ -102,7 +102,13 @@ class GreedyRegistration(AbstractRegistration, DeformableMixin):
                 displacement_reg: Optional[Union[Callable, nn.Module]] = None,
                 blur: bool = True,
                 freeform: bool = False,
-                custom_loss: nn.Module = None, **kwargs) -> None:
+                custom_loss: nn.Module = None,
+                displacement_dtype: Optional[torch.dtype] = None,
+                displacement_amax: float = 0.5,
+                displacement_rounding: str = 'stochastic',
+                displacement_seed: int = 0,
+                displacement_grad_dtype: Optional[torch.dtype] = None,
+                **kwargs) -> None:
         # initialize abstract registration
         # nn.Module.__init__(self)
         super().__init__(scales=scales, iterations=iterations, fixed_images=fixed_images, moving_images=moving_images,
@@ -119,6 +125,8 @@ class GreedyRegistration(AbstractRegistration, DeformableMixin):
         self.deformation_type = deformation_type
         # specify deformation type
         if deformation_type == 'geodesic':
+            if displacement_dtype is not None or displacement_grad_dtype is not None:
+                raise ValueError('displacement_dtype currently requires compositive deformation')
             logger.warn(f"Use compositive deformation for better performance")
             logger.info(f"Using geodesic deformation with {integrator_n} integration steps")
             warp = StationaryVelocity(fixed_images, moving_images, integrator_n=integrator_n, optimizer=optimizer, optimizer_lr=optimizer_lr, optimizer_params=optimizer_params, dtype=self.dtype,
@@ -126,6 +134,9 @@ class GreedyRegistration(AbstractRegistration, DeformableMixin):
         elif deformation_type == 'compositive':
             warp = CompositiveWarp(fixed_images, moving_images, optimizer=optimizer, optimizer_lr=optimizer_lr, optimizer_params=optimizer_params, \
                 dtype=self.dtype,
+                displacement_dtype=displacement_dtype, displacement_amax=displacement_amax,
+                displacement_rounding=displacement_rounding, displacement_seed=displacement_seed,
+                displacement_grad_dtype=displacement_grad_dtype,
                 smoothing_grad_sigma=smooth_grad_sigma, smoothing_warp_sigma=smooth_warp_sigma, init_scale=scales[0], freeform=freeform)
             smooth_warp_sigma = 0  # this work is delegated to compositive warp
         else:
@@ -329,12 +340,16 @@ class GreedyRegistration(AbstractRegistration, DeformableMixin):
 
             for i in pbar:
                 self.warp.set_zero_grad()
-                warp_field = self.warp.get_warp()  # [N, HWD, 3]
+                compressed = getattr(self.warp, 'quantized', False)
+                warp_field = None if compressed and self.displacement_reg is None else self.warp.get_warp()
                 # smooth out the warp field if asked to
                 if self.smooth_warp_sigma > 0:
                     warp_field = separable_filtering(warp_field.permute(*self.warp.permute_vtoimg), warp_gaussian).permute(*self.warp.permute_imgtov)
                 # move the image
-                moved_image = fireants_interpolator(moving_image_blur, affine=affine_map_init, grid=warp_field, mode='bilinear', align_corners=True, is_displacement=True)
+                if compressed:
+                    moved_image = self.warp.sample_image(moving_image_blur, affine=affine_map_init)
+                else:
+                    moved_image = fireants_interpolator(moving_image_blur, affine=affine_map_init, grid=warp_field, mode='bilinear', align_corners=True, is_displacement=True)
                 loss = self.loss_fn(moved_image, fixed_image_down)
                 # apply regularization on the warp field
                 if self.displacement_reg is not None:

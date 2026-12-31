@@ -48,7 +48,16 @@ setup(
                 #'cxx': ['-O3'],
                 #'nvcc': ['-O3']
             #}
-        )
+        ),
+        cpp_extension.CUDAExtension(
+            name='fireants_quantized_ops',
+            sources=[
+                'src/QuantizedDisplacement.cpp',
+                'src/QuantizedSampler.cu',
+                'src/QuantizedField.cu',
+            ],
+            extra_compile_args={'nvcc': ['-lineinfo']},
+        ),
     ],
     cmdclass={'build_ext': cpp_extension.BuildExtension},
     install_requires=['torch>=2.3.0'],

@@ -1,5 +1,16 @@
 # OASIS validation: displacement dtype and memory presets
 
+The API supports memory levels 0/1 only. Blockwise 8-bit Adam moments were
+evaluated as experimental modes 2/3 and removed because of substantial Dice
+degradation; see the [rejected experiment](int8_adam8_oasis.md).
+The tables below preserve the 12-configuration level-0/1 sweep. See also the
+[level-0 roofline and memory-scaling analysis](int8_roofline.md).
+
+The 19-pair tables below used the standalone backend. Their large level-0 memory
+gap includes a fallback identity grid; the original fused BF16 path avoids that
+grid. The newer fused-backend profile saves about 29.5 MiB, of which only 19.69 MiB
+is intrinsic displacement compression. See the roofline analysis for the distinction.
+
 All 19 official Learn2Reg OASIS validation pairs (20 brains), 228 registrations. Only INT8 `amax=0.25` was tested in this sweep; 0.25 is now the API default and remains user configurable. These results supersede the earlier tables for the current precision presets.
 
 ## Precision presets

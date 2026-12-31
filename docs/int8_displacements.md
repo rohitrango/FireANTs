@@ -68,6 +68,11 @@ also matter. See the [OASIS benchmark](benchmarks/int8_oasis.md).
 Level 1 is unsupported for geodesic deformation and other optimizers; level 0
 leaves those existing modes unchanged.
 
+Only levels 0/1 are supported. Experimental 8-bit Adam moment modes 2/3 were
+removed after substantial OASIS Dice degradation; the retained implementation
+supports BF16 or FP32 moment storage. See the [rejected experiment](benchmarks/int8_adam8_oasis.md)
+and [level-0 roofline and memory-scaling analysis](benchmarks/int8_roofline.md).
+
 ## Representation and updates
 
 Signed symmetric quantization uses `u = q * (amax / 127)` with codes `-127..127`.

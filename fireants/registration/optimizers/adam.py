@@ -209,8 +209,8 @@ class WarpAdam:
             if self.reset:
                 logger.info("Resetting optimizer")
                 warp_size = [self.batch_size, *size, self.n_dims]
-                self.exp_avg = torch.zeros(warp_size, device=self.device if not self.offload else 'cpu')
-                self.exp_avg_sq = torch.zeros(warp_size, device=self.device if not self.offload else 'cpu')
+                self.exp_avg = torch.zeros(warp_size, dtype=self.exp_avg.dtype, device=self.device if not self.offload else 'cpu')
+                self.exp_avg_sq = torch.zeros(warp_size, dtype=self.exp_avg_sq.dtype, device=self.device if not self.offload else 'cpu')
             else:
                 self.exp_avg = F.interpolate(self.exp_avg.detach().permute(*self.permute_vtoimg), size=size, mode=mode, align_corners=True, 
                                     ).permute(*self.permute_imgtov)

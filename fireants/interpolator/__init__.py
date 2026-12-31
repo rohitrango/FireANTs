@@ -122,6 +122,36 @@ class GridSampleDispatcher:
     @augment_registry_backend.__func__
     def __call__(self, *args, **kwargs) -> Any:
         """Dispatch to appropriate grid sample implementation."""
+        image = kwargs.get('input', args[0] if args else None)
+        field = kwargs.get('grid', args[2] if len(args) > 2 else None)
+        affine = kwargs.get('affine', args[1] if len(args) > 1 else None)
+        grid_affine = kwargs.get('grid_affine', args[3] if len(args) > 3 and image.ndim == 5 else None)
+        mixed_geometry = isinstance(field, torch.Tensor) and any(
+            isinstance(matrix, torch.Tensor) and matrix.dtype != field.dtype
+            for matrix in (affine, grid_affine))
+        # The standalone sampler also provides floating mixed precision when
+        # the optional original fused extension is unavailable, or when affine
+        # and field storage differ. Preserve compatible installed FFO paths.
+        if (isinstance(image, torch.Tensor) and image.is_cuda
+                and isinstance(field, torch.Tensor)
+                and (not self._use_ffo or mixed_geometry)
+                and image.dtype in (torch.float32, torch.bfloat16)
+                and field.dtype in (torch.float32, torch.bfloat16)
+                and (image.dtype == torch.bfloat16 or field.dtype == torch.bfloat16)
+                and kwargs.get('mode', 'bilinear') in ('bilinear', 'nearest')
+                and kwargs.get('is_displacement', True)):
+            from fireants.interpolator.quantized import sample
+            options = dict(kwargs)
+            options.pop('input', None)
+            options.pop('grid', None)
+            if len(args) > 1:
+                # Keep the legacy positional (input, affine, grid, ...) API.
+                import inspect
+                function = torch_grid_sampler_3d if image.ndim == 5 else torch_grid_sampler_2d
+                options = dict(inspect.signature(function).bind_partial(*args, **kwargs).arguments)
+                options.pop('input', None)
+                options.pop('grid', None)
+            return sample(image, field, **options)
         mode = kwargs.get("mode", "bilinear")
         if mode == "genericlabel":
             # Reroute to generic-label fused sampler (single tensor, return_probs=False)

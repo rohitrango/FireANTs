@@ -48,8 +48,18 @@ class CompositiveWarp(nn.Module, AbstractDeformation):
                 smoothing_grad_sigma: float = 0.5, smoothing_warp_sigma: float = 0.5, 
                 freeform: bool = False,
                 dtype: torch.dtype = torch.float32,
+                displacement_dtype: Optional[torch.dtype] = None,
+                displacement_amax: float = 0.25,
+                displacement_rounding: str = 'stochastic',
+                displacement_seed: int = 0,
+                displacement_grad_dtype: Optional[torch.dtype] = None,
+                save_memory_level: int = 0,
                 ) -> None:
         super().__init__()
+        if type(save_memory_level) is not int or save_memory_level not in (0, 1):
+            raise ValueError('save_memory_level must be 0 or 1')
+        self.save_memory_level = save_memory_level
+        optimizer_params = deepcopy(optimizer_params)
         self.num_images = num_images = max(fixed_images.size(), moving_images.size())
         spatial_dims = fixed_images.shape[2:]  # [H, W, [D]]
         self.n_dims = len(spatial_dims)  # number of spatial dimensions
@@ -65,11 +75,39 @@ class CompositiveWarp(nn.Module, AbstractDeformation):
         # set size
         if init_scale > 1:
             spatial_dims = [max(int(s / init_scale), MIN_IMG_SIZE) for s in spatial_dims]
-        warp = torch.zeros([num_images, *spatial_dims, self.n_dims], dtype=dtype, device=fixed_images.device)  # [N, HWD, dims]
-        self.register_parameter('warp', nn.Parameter(warp))
+        displacement_dtype = dtype if displacement_dtype is None else displacement_dtype
+        if displacement_dtype not in (torch.float32, torch.bfloat16, torch.float64, torch.float16, torch.int8):
+            raise ValueError('unsupported displacement_dtype')
+        self.quantized = displacement_dtype == torch.int8
+        if optimizer.lower() in ('sgd', 'adam') and displacement_dtype in (torch.int8, torch.bfloat16, torch.float32):
+            # Presets reproduce the mixed-precision and BF16-update experiments.
+            # Explicit dtype options remain available as independent overrides.
+            optimizer_params.setdefault('update_dtype', torch.float32 if save_memory_level == 0 else torch.bfloat16)
+            if optimizer.lower() == 'adam':
+                optimizer_params.setdefault('state_dtype', torch.bfloat16)
+            if self.quantized and displacement_grad_dtype is None:
+                displacement_grad_dtype = torch.bfloat16
+        elif save_memory_level:
+            raise ValueError('save_memory_level=1 requires compositive SGD/Adam with INT8, BF16 or FP32 fields')
+        if not self.quantized and displacement_grad_dtype not in (None, displacement_dtype):
+            raise ValueError('floating displacement parameters require a matching displacement_grad_dtype')
+        if self.quantized:
+            dtype = torch.float32
+            from .quantized import QuantizedDisplacement
+            if optimizer.lower() not in ('sgd', 'adam'):
+                raise ValueError('INT8 displacement supports SGD and Adam')
+            self.warp = QuantizedDisplacement(
+                [num_images, *spatial_dims, self.n_dims], fixed_images.device,
+                amax=displacement_amax, rounding=displacement_rounding, seed=displacement_seed,
+                gradient_dtype=displacement_grad_dtype or optimizer_params.get('update_dtype') or torch.float32)
+        else:
+            warp = torch.zeros([num_images, *spatial_dims, self.n_dims], dtype=displacement_dtype, device=fixed_images.device)
+            self.register_parameter('warp', nn.Parameter(warp))
 
         # attach grad hook if smooothing of the gradient is required
         self.smoothing_grad_sigma = smoothing_grad_sigma
+        self.compute_dtype = dtype
+        self.gradient_compute_dtype = optimizer_params.get('update_dtype') or dtype
         if smoothing_grad_sigma > 0:
             self.smoothing_grad_gaussians = [gaussian_1d(s, truncated=2) for s in (torch.zeros(self.n_dims, device=fixed_images.device, dtype=dtype) + smoothing_grad_sigma)]
         self.attach_grad_hook()
@@ -96,8 +134,11 @@ class CompositiveWarp(nn.Module, AbstractDeformation):
     
     def attach_grad_hook(self):
         ''' attack the grad hook to the velocity field if needed '''
-        if self.smoothing_grad_sigma > 0:
-            hook = partial(grad_smoothing_hook, gaussians=self.smoothing_grad_gaussians)
+        if self.smoothing_grad_sigma > 0 and not self.quantized:
+            compute_dtype = self.gradient_compute_dtype
+            gaussians = self.smoothing_grad_gaussians
+            def hook(grad):
+                return grad_smoothing_hook(grad.to(compute_dtype), gaussians).to(grad.dtype)
             self.warp.register_hook(hook)
     
     def initialize_grid(self):
@@ -111,17 +152,33 @@ class CompositiveWarp(nn.Module, AbstractDeformation):
         self.optimizer.zero_grad()
     
     def step(self, loss: Optional[torch.Tensor] = None):
+        if self.quantized and self.smoothing_grad_sigma > 0 and self.warp.grad is not None:
+            self.warp.grad = grad_smoothing_hook(
+                self.warp.grad.to(self.gradient_compute_dtype), self.smoothing_grad_gaussians).to(self.warp.gradient_dtype)
         self.optimizer.step(loss)
 
     def get_warp(self):
         ''' return warp function '''
-        warp = self.warp
+        warp = self.warp.decode() if self.quantized else self.warp
         return warp
+
+    def sample_image(self, image, affine=None):
+        if self.quantized:
+            from fireants.interpolator.quantized import sample
+            return sample(image, self.warp, affine=affine)
+        from fireants.interpolator import fireants_interpolator
+        return fireants_interpolator(image, affine=affine, grid=self.warp,
+                                     mode='bilinear', align_corners=True, is_displacement=True)
     
     def get_inverse_warp(self):
         raise NotImplementedError('Inverse warp not implemented for compositive warp, use `compositive_warp_inverse` from warputils.py instead')
     
     def set_size(self, size):
+        if self.quantized:
+            self.warp.resize_(size)
+            self.optimizer.set_data_and_size(self.warp, size)
+            self.initialize_grid()
+            return
         # print(f"Setting size to {size}")
         ''' size: [H, W, D] or [H, W] '''
         mode = 'bilinear' if self.n_dims == 2 else 'trilinear'

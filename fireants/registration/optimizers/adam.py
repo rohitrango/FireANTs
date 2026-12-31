@@ -31,15 +31,18 @@ import logging
 logger = logging.getLogger(__name__)
 USE_NO_GP = bool(int(os.environ.get('USE_NO_GP', '0').lower()))
 
-def _compose_displacement_fields(u, v, affine_init, grid):
+def _compose_displacement_fields(u, v, affine_init, grid, direct=False):
     """Displacement of (Id + u) ∘ (Id + v): apply v first, then u.
 
     Result at x: v(x) + u(x + v(x))
     """
+    if direct:
+        from fireants.interpolator.quantized import compose
+        return compose(u, v)
     return v + fireants_interpolator.warp_composer(u, affine=affine_init, v=v, grid=grid, align_corners=True)
 
 
-def compose_n_warps(u, n, affine_init, grid):
+def compose_n_warps(u, n, affine_init, grid, direct=False):
     """Compute displacement of (Id + u)^n via binary scaling-and-squaring.
 
     For n = 13 = 8 + 4 + 1:
@@ -62,8 +65,8 @@ def compose_n_warps(u, n, affine_init, grid):
                 result = power.clone()
             else:
                 # higher-exponent power is applied after accumulated result
-                result = _compose_displacement_fields(power, result, affine_init, grid)
-        power = _compose_displacement_fields(power, power, affine_init, grid)
+                result = _compose_displacement_fields(power, result, affine_init, grid, direct=direct)
+        power = _compose_displacement_fields(power, power, affine_init, grid, direct=direct)
         n >>= 1
 
     return result
@@ -128,9 +131,17 @@ class WarpAdam:
                  # distributed params
                  rank: int = 0, 
                  dim_to_shard: int = 0,
-                 dtype: torch.dtype = torch.float32):
+                 dtype: torch.dtype = torch.float32,
+                 state_dtype: Optional[torch.dtype] = None,
+                 update_dtype: Optional[torch.dtype] = None):
         # init
         self.dtype = dtype
+        if update_dtype not in (None, torch.float32, torch.bfloat16):
+            raise ValueError('update_dtype must be torch.float32 or torch.bfloat16')
+        self.update_dtype = dtype if update_dtype is None else update_dtype
+        if state_dtype not in (None, torch.float32, torch.bfloat16):
+            raise ValueError('state_dtype must be torch.float32 or torch.bfloat16')
+        self.state_dtype = self.update_dtype if state_dtype is None else state_dtype
         if beta1 < 0.0 or beta1 >= 1.0:
             raise ValueError("Invalid beta1 value: {}".format(beta1))
         if beta2 < 0.0 or beta2 >= 1.0:
@@ -158,10 +169,14 @@ class WarpAdam:
         # offload params
         self.device = warp.device
         self.adam_update_kernel = adam_update_fused if self.device.type == 'cuda' else adam_update_fused_baseline
+        if self.update_dtype == torch.bfloat16:
+            # Keep bias-correction, sqrt/division intermediates as BF16 tensors
+            # rather than using a float-expression fused update.
+            self.adam_update_kernel = adam_update_fused_baseline
         self.offload = offload
         # warp grad params
-        self.exp_avg = torch.zeros_like(warp, device=self.device if not self.offload else 'cpu')
-        self.exp_avg_sq = torch.zeros_like(warp, device=self.device if not self.offload else 'cpu')
+        self.exp_avg = torch.zeros(warp.shape, dtype=self.state_dtype, device=self.device if not self.offload else 'cpu')
+        self.exp_avg_sq = torch.zeros(warp.shape, dtype=self.state_dtype, device=self.device if not self.offload else 'cpu')
         self.permute_imgtov = (0, *range(2, self.n_dims+2), 1)  # [N, HWD, dims] -> [N, HWD, dims] -> [N, dims, HWD]
         self.permute_vtoimg = (0, self.n_dims+1, *range(1, self.n_dims+1))  # [N, dims, HWD] -> [N, HWD, dims]
         # set grid
@@ -213,9 +228,9 @@ class WarpAdam:
                 self.exp_avg_sq = torch.zeros(warp_size, dtype=self.exp_avg_sq.dtype, device=self.device if not self.offload else 'cpu')
             else:
                 self.exp_avg = F.interpolate(self.exp_avg.detach().permute(*self.permute_vtoimg), size=size, mode=mode, align_corners=True, 
-                                    ).permute(*self.permute_imgtov)
+                                    ).permute(*self.permute_imgtov).contiguous()
                 self.exp_avg_sq = F.interpolate(self.exp_avg_sq.detach().permute(*self.permute_vtoimg), size=size, mode=mode, align_corners=True, 
-                                    ).permute(*self.permute_imgtov)
+                                    ).permute(*self.permute_imgtov).contiguous()
             
             # offload it back to CPU
             if self.offload:
@@ -230,7 +245,8 @@ class WarpAdam:
     
     def initialize_grid(self, size, grid_copy=None):
         ''' initialize the grid (so that we can use it independent of the grid elsewhere) '''
-        if fireants_interpolator.use_ffo:
+        if (fireants_interpolator.use_ffo or not isinstance(self.warp, torch.Tensor)
+                or self.update_dtype == torch.bfloat16):
             self.grid = None
         else:
             if grid_copy is None:
@@ -241,6 +257,8 @@ class WarpAdam:
     def zero_grad(self):
         ''' set the gradient to none '''
         self.warp.grad = None
+        if not isinstance(self.warp, torch.Tensor):
+            self.warp.zero_grad()
     
     def augment_jacobian(self, u):
         # Multiply u (which represents dL/dphi most likely) with Jacobian indexed by J[..., xyz, ..., phi]
@@ -249,7 +267,10 @@ class WarpAdam:
             logger.warning("Using fused grid sampler, Jacobian is not computed, returning input")
             return u
         else:
-            jac = jacobian_fn(self.warp.data + self.grid, normalize=True)  # [B, dims, H, W, [D], dims]
+            grid = self.grid
+            if grid is None:
+                grid = F.affine_grid(self.affine_init, [self.batch_size, 1, *self.warp.shape[1:-1]], align_corners=True)
+            jac = jacobian_fn(self.warp.data + grid, normalize=True).to(u.dtype)  # [B, dims, H, W, [D], dims]
             if self.n_dims == 2:
                 ujac = torch.einsum('bxhwp,bhwp->bhwx', jac, u)
             else:
@@ -258,12 +279,14 @@ class WarpAdam:
     
     def step(self, loss: Optional[torch.Tensor] = None):
         ''' check for momentum, and other things '''
-        grad = self.warp.grad.data
+        if self.warp.grad is None:
+            return
+        grad = self.warp.grad.data.to(self.update_dtype).contiguous()
         if self.multiply_jacobian:
             grad = self.augment_jacobian(grad)
         # add weight decay term
         if self.weight_decay > 0:
-            grad.add_(self.warp.data, alpha=self.weight_decay)
+            grad.add_(self.warp.data.to(grad.dtype), alpha=self.weight_decay)
         # compute moments
         self.step_t += 1
 
@@ -274,14 +297,22 @@ class WarpAdam:
             self.exp_avg = self.exp_avg.to(self.device)
             self.exp_avg_sq = self.exp_avg_sq.to(self.device)
 
-        self.exp_avg.mul_(self.beta1).add_(grad, alpha=1-self.beta1)
-        self.exp_avg_sq.mul_(self.beta2).addcmul_(grad, grad.conj(), value=1-self.beta2)
+        # Cast only when explicitly requesting different storage/update formats.
+        # BF16 state + BF16 updates create no FP32 moment promotion buffers.
+        exp_avg = self.exp_avg.to(self.update_dtype)
+        exp_avg_sq = self.exp_avg_sq.to(self.update_dtype)
+        exp_avg.mul_(self.beta1).add_(grad, alpha=1-self.beta1)
+        exp_avg_sq.mul_(self.beta2).addcmul_(grad, grad.conj(), value=1-self.beta2)
         # bias correction
         beta_correction1 = 1 - self.beta1 ** self.step_t
         beta_correction2 = 1 - self.beta2 ** self.step_t
 
         # adam_update_fused(grad, self.exp_avg, self.exp_avg_sq, beta_correction1, beta_correction2, self.eps)
-        self.adam_update_kernel(grad, self.exp_avg, self.exp_avg_sq, beta_correction1, beta_correction2, self.eps)
+        self.adam_update_kernel(grad, exp_avg, exp_avg_sq, beta_correction1, beta_correction2, self.eps)
+        if self.state_dtype != self.update_dtype:
+            self.exp_avg.copy_(exp_avg)
+            self.exp_avg_sq.copy_(exp_avg_sq)
+        del exp_avg, exp_avg_sq
 
         # we offload this to CPU
         if self.offload:
@@ -302,8 +333,15 @@ class WarpAdam:
         if self.freeform:
             grad.mul_(-self.lr)
             if self.compose_n > 1:
-                grad = compose_n_warps(grad, self.compose_n, self.affine_init, self.grid)
+                grad = compose_n_warps(grad, self.compose_n, self.affine_init, self.grid,
+                                       direct=self.update_dtype == torch.bfloat16)
             # self.warp.data.copy_(grad + self.warp.data)
+            if not isinstance(self.warp, torch.Tensor):
+                grad.add_(self.warp.data.to(grad.dtype))
+                if self.smoothing_gaussians is not None:
+                    grad = self.smoothing_wrapper(grad, self.smoothing_gaussians, self.padding_smoothing)
+                self.warp.encode_(grad)
+                return
             self.warp.data.add_(grad)
             if self.smoothing_gaussians is not None:
                 self.warp.data = self.smoothing_wrapper(self.warp.data, self.smoothing_gaussians, self.padding_smoothing)
@@ -320,17 +358,26 @@ class WarpAdam:
             # multiply by learning rate
             grad.mul_(-self.lr)
             if self.compose_n > 1:
-                grad = compose_n_warps(grad, self.compose_n, self.affine_init, self.grid)
+                grad = compose_n_warps(grad, self.compose_n, self.affine_init, self.grid,
+                                       direct=self.update_dtype == torch.bfloat16)
             # print(grad.abs().max().item(), self.half_resolution, self.warp.shape)
             # compositional update
             # w = grad + F.grid_sample(self.warp.data.permute(*self.permute_vtoimg), self.grid + grad, mode='bilinear', align_corners=True).permute(*self.permute_imgtov)
             # w = grad + 
             ## grad = grad + warp * (x + grad)   # this is the compositional update
-            grad.add_(fireants_interpolator.warp_composer(self.warp.data, affine=self.affine_init, v=grad, grid=self.grid, align_corners=True))
+            if isinstance(self.warp, torch.Tensor) and self.update_dtype != torch.bfloat16:
+                grad.add_(fireants_interpolator.warp_composer(self.warp.data.to(self.dtype), affine=self.affine_init, v=grad, grid=self.grid, align_corners=True))
+            else:
+                from fireants.interpolator.quantized import compose
+                with torch.no_grad():
+                    grad = compose(self.warp, grad)
             ### WRONG Code below - do not uncomment (think why)
             # fireants_interpolator.warp_composer(self.warp.data, affine=self.affine_init, v=grad, grid=self.grid, align_corners=True, min_coords=None, max_coords=None, output=grad)
             # w = grad
             # smooth result if asked for
             if self.smoothing_gaussians is not None:
                 grad = self.smoothing_wrapper(grad, self.smoothing_gaussians, self.padding_smoothing)
-            self.warp.data.copy_(grad)
+            if isinstance(self.warp, torch.Tensor):
+                self.warp.data.copy_(grad)
+            else:
+                self.warp.encode_(grad)

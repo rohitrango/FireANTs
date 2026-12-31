@@ -69,6 +69,12 @@ class SyNRegistration(AbstractRegistration, DeformableMixin):
         displacement_reg (Optional[Union[Callable, nn.Module]], optional): Regularization on displacement field.
             Defaults to None.
         blur (bool, optional): Whether to blur images during downsampling. Defaults to True.
+        displacement_dtype (torch.dtype, optional): Compositive field storage dtype,
+            independent of image dtype and floating registration dtype.
+        displacement_amax (float, optional): Maximum absolute INT8 displacement
+            component in normalized coordinates. Defaults to 0.5.
+        displacement_rounding (str, optional): INT8 'stochastic' or 'nearest' rounding.
+        displacement_seed (int, optional): Reproducible INT8 rounding seed.
         custom_loss (nn.Module, optional): Custom loss module. Defaults to None.
 
     Attributes:
@@ -95,7 +101,16 @@ class SyNRegistration(AbstractRegistration, DeformableMixin):
                 warp_reg: Optional[Union[Callable, nn.Module]] = None,
                 displacement_reg: Optional[Union[Callable, nn.Module]] = None,
                 blur: bool = True,
-                custom_loss: nn.Module = None, **kwargs) -> None:
+                custom_loss: nn.Module = None,
+                displacement_dtype: Optional[torch.dtype] = None,
+                displacement_amax: float = 0.25,
+                displacement_rounding: str = 'stochastic',
+                displacement_seed: int = 0,
+                displacement_grad_dtype: Optional[torch.dtype] = None,
+                save_memory_level: int = 0,
+                **kwargs) -> None:
+        if type(save_memory_level) is not int or save_memory_level not in (0, 1):
+            raise ValueError('save_memory_level must be 0 or 1')
         # initialize abstract registration
         # nn.Module.__init__(self)
         super().__init__(scales=scales, iterations=iterations, fixed_images=fixed_images, moving_images=moving_images, reduction=reduction,
@@ -111,6 +126,10 @@ class SyNRegistration(AbstractRegistration, DeformableMixin):
 
 
         if deformation_type == 'geodesic':
+            if save_memory_level:
+                raise ValueError('save_memory_level=1 requires compositive deformation')
+            if displacement_dtype is not None or displacement_grad_dtype is not None:
+                raise ValueError('displacement_dtype currently requires compositive deformation')
             fwd_warp = StationaryVelocity(fixed_images, moving_images, integrator_n=integrator_n, dtype=self.dtype,
                                         optimizer=optimizer, optimizer_lr=optimizer_lr, optimizer_params=optimizer_params,
                                         smoothing_grad_sigma=smooth_grad_sigma)
@@ -120,9 +139,17 @@ class SyNRegistration(AbstractRegistration, DeformableMixin):
         elif deformation_type == 'compositive':
             fwd_warp = CompositiveWarp(fixed_images, moving_images, optimizer=optimizer, optimizer_lr=optimizer_lr, optimizer_params=optimizer_params, \
                 dtype=self.dtype,
+                displacement_dtype=displacement_dtype, displacement_amax=displacement_amax,
+                displacement_rounding=displacement_rounding, displacement_seed=displacement_seed,
+                displacement_grad_dtype=displacement_grad_dtype,
+                save_memory_level=save_memory_level,
                                    smoothing_grad_sigma=smooth_grad_sigma, smoothing_warp_sigma=smooth_warp_sigma)
             rev_warp = CompositiveWarp(fixed_images, moving_images, optimizer=optimizer, optimizer_lr=optimizer_lr, optimizer_params=optimizer_params, \
                 dtype=self.dtype,
+                displacement_dtype=displacement_dtype, displacement_amax=displacement_amax,
+                displacement_rounding=displacement_rounding, displacement_seed=displacement_seed,
+                displacement_grad_dtype=displacement_grad_dtype,
+                save_memory_level=save_memory_level,
                                    smoothing_grad_sigma=smooth_grad_sigma, smoothing_warp_sigma=smooth_warp_sigma)
             smooth_warp_sigma = 0  # this work is delegated to compositive warp
         else:
@@ -295,18 +322,26 @@ class SyNRegistration(AbstractRegistration, DeformableMixin):
                 # set zero grads
                 self.fwd_warp.set_zero_grad()
                 self.rev_warp.set_zero_grad()
-                # get warp fields and smooth them
-                fwd_warp_field = self.fwd_warp.get_warp()  # [N, HWD, 3]
-                rev_warp_field = self.rev_warp.get_warp()
+                # Compressed fields are read directly by sampling kernels. Only
+                # materialize decoded fields for regularizers or field smoothing.
+                compressed = getattr(self.fwd_warp, 'quantized', False)
+                need_fields = (not compressed or self.smooth_warp_sigma > 0
+                               or self.warp_reg is not None or self.displacement_reg is not None)
+                fwd_warp_field = self.fwd_warp.get_warp() if need_fields else None
+                rev_warp_field = self.rev_warp.get_warp() if need_fields else None
                 # smooth if required
                 if self.smooth_warp_sigma > 0:
                     fwd_warp_field = separable_filtering(fwd_warp_field.permute(*self.fwd_warp.permute_vtoimg), warp_gaussian).permute(*self.fwd_warp.permute_imgtov)
                     rev_warp_field = separable_filtering(rev_warp_field.permute(*self.rev_warp.permute_vtoimg), warp_gaussian).permute(*self.rev_warp.permute_imgtov)
                 # moved and fixed coords
                 # warp the "moving image" to moved_image_warp and fixed to "fixed image warp"
-                moved_image_warp = fireants_interpolator(moving_image_blur, affine=affine_map_init, grid=fwd_warp_field.contiguous(), mode='bilinear', align_corners=True, is_displacement=True)
-                # reverse warp
-                fixed_image_warp = fireants_interpolator(fixed_image_down, affine=None, grid=rev_warp_field.contiguous(), mode='bilinear', align_corners=True, is_displacement=True)
+                if compressed:
+                    moved_image_warp = self.fwd_warp.sample_image(moving_image_blur, affine=affine_map_init)
+                    fixed_image_warp = self.rev_warp.sample_image(fixed_image_down)
+                else:
+                    moved_image_warp = fireants_interpolator(moving_image_blur, affine=affine_map_init, grid=fwd_warp_field.contiguous(), mode='bilinear', align_corners=True, is_displacement=True)
+                    # reverse warp
+                    fixed_image_warp = fireants_interpolator(fixed_image_down, affine=None, grid=rev_warp_field.contiguous(), mode='bilinear', align_corners=True, is_displacement=True)
                 # compute loss
                 loss = self.loss_fn(moved_image_warp, fixed_image_warp) 
                 # add regularization

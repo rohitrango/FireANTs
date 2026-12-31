@@ -83,8 +83,8 @@ def test_syn_independent_dtypes_smoke(dimensions, optimizer, image_dtype, field_
         else:
             assert field.dtype == torch.bfloat16
         if optimizer == "Adam":
-            assert deformation.optimizer.exp_avg.dtype == torch.float32
-            assert deformation.optimizer.exp_avg_sq.dtype == torch.float32
+            assert deformation.optimizer.exp_avg.dtype == torch.bfloat16
+            assert deformation.optimizer.exp_avg_sq.dtype == torch.bfloat16
     if dimensions == 2:
         with torch.no_grad():
             moved_midpoint = registration.fwd_warp.sample_image(moving())

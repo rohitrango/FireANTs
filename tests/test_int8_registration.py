@@ -23,12 +23,12 @@ def test_amax_validation(amax):
         QuantizedDisplacement((1, 9, 11, 2), device="cuda", amax=amax)
 
 
-def test_default_amax_is_half_and_storage_is_int8():
+def test_default_amax_is_quarter_and_storage_is_int8():
     field = QuantizedDisplacement((1, 9, 11, 2), device="cuda", rounding="nearest")
-    assert field.amax == 0.5
+    assert field.amax == 0.25
     field.encode_(torch.ones(field.shape, device="cuda"))
     assert field.values.dtype == torch.int8
-    torch.testing.assert_close(field.decode(), torch.full(field.shape, 0.5, device="cuda"))
+    torch.testing.assert_close(field.decode(), torch.full(field.shape, 0.25, device="cuda"))
 
 
 @pytest.mark.parametrize("amax", [0.25, 0.5])
@@ -229,8 +229,8 @@ def test_greedy_independent_dtypes_and_optimizer_progress(optimizer, image_dtype
     state = registration.warp.optimizer
     assert state.affine_init.dtype == torch.float32
     if optimizer == "Adam":
-        assert state.exp_avg.dtype == torch.float32
-        assert state.exp_avg_sq.dtype == torch.float32
+        assert state.exp_avg.dtype == torch.bfloat16
+        assert state.exp_avg_sq.dtype == torch.bfloat16
     else:
         assert state.velocity.dtype == torch.float32
     result = F.grid_sample(moving, identity + displacement, align_corners=True)

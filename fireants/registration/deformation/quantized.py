@@ -23,7 +23,7 @@ class _Decode(torch.autograd.Function):
 
 
 class QuantizedDisplacement(nn.Module):
-    def __init__(self, shape, device, amax=0.5, rounding="stochastic", seed=0,
+    def __init__(self, shape, device, amax=0.25, rounding="stochastic", seed=0,
                  gradient_dtype=torch.float32):
         super().__init__()
         if len(shape) not in (4, 5) or shape[-1] != len(shape) - 2 or min(shape) <= 0:

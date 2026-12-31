@@ -103,11 +103,14 @@ class SyNRegistration(AbstractRegistration, DeformableMixin):
                 blur: bool = True,
                 custom_loss: nn.Module = None,
                 displacement_dtype: Optional[torch.dtype] = None,
-                displacement_amax: float = 0.5,
+                displacement_amax: float = 0.25,
                 displacement_rounding: str = 'stochastic',
                 displacement_seed: int = 0,
                 displacement_grad_dtype: Optional[torch.dtype] = None,
+                save_memory_level: int = 0,
                 **kwargs) -> None:
+        if type(save_memory_level) is not int or save_memory_level not in (0, 1):
+            raise ValueError('save_memory_level must be 0 or 1')
         # initialize abstract registration
         # nn.Module.__init__(self)
         super().__init__(scales=scales, iterations=iterations, fixed_images=fixed_images, moving_images=moving_images, reduction=reduction,
@@ -123,6 +126,8 @@ class SyNRegistration(AbstractRegistration, DeformableMixin):
 
 
         if deformation_type == 'geodesic':
+            if save_memory_level:
+                raise ValueError('save_memory_level=1 requires compositive deformation')
             if displacement_dtype is not None or displacement_grad_dtype is not None:
                 raise ValueError('displacement_dtype currently requires compositive deformation')
             fwd_warp = StationaryVelocity(fixed_images, moving_images, integrator_n=integrator_n, dtype=self.dtype,
@@ -137,12 +142,14 @@ class SyNRegistration(AbstractRegistration, DeformableMixin):
                 displacement_dtype=displacement_dtype, displacement_amax=displacement_amax,
                 displacement_rounding=displacement_rounding, displacement_seed=displacement_seed,
                 displacement_grad_dtype=displacement_grad_dtype,
+                save_memory_level=save_memory_level,
                                    smoothing_grad_sigma=smooth_grad_sigma, smoothing_warp_sigma=smooth_warp_sigma)
             rev_warp = CompositiveWarp(fixed_images, moving_images, optimizer=optimizer, optimizer_lr=optimizer_lr, optimizer_params=optimizer_params, \
                 dtype=self.dtype,
                 displacement_dtype=displacement_dtype, displacement_amax=displacement_amax,
                 displacement_rounding=displacement_rounding, displacement_seed=displacement_seed,
                 displacement_grad_dtype=displacement_grad_dtype,
+                save_memory_level=save_memory_level,
                                    smoothing_grad_sigma=smooth_grad_sigma, smoothing_warp_sigma=smooth_warp_sigma)
             smooth_warp_sigma = 0  # this work is delegated to compositive warp
         else:

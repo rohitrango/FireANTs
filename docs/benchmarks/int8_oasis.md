@@ -1,75 +1,92 @@
-# Matched BF16 optimizer comparison on OASIS
+# OASIS validation: displacement dtype and memory presets
 
-**This is a BF16 optimizer-tensor comparison.** Displacement gradients, Adam first/second moments, gradient smoothing, normalization and update intermediates use BF16 on both sides. There are no full-field FP32 gradient or moment promotion buffers in the tested optimizer step. INT8 changes displacement storage, not optimizer precision.
+All 19 official Learn2Reg OASIS validation pairs (20 brains), 228 registrations. Only INT8 `amax=0.25` was tested in this sweep; 0.25 is now the API default and remains user configurable. These results supersede the earlier tables for the current precision presets.
 
-Images remain BF16. The same FP32 LNCC loss and FP32 spatial-coordinate/interpolation arithmetic are used on both sides. BF16 tensor operations can use higher-precision register accumulations inside CUDA kernels; the precision claim concerns optimizer tensors and their rounding, not every machine instruction.
+## Precision presets
 
-The earlier BF16-storage/FP32-update experiments were mixed-precision experiments and are not the BF16-optimizer baseline below. In particular, their Adam parity result must not be carried over to BF16 update arithmetic.
+`save_memory_level=0` (default) reproduces the earlier mixed-precision optimizer: BF16 stored Adam moments and INT8 gradients, with FP32 gradient smoothing, working moments, normalization, update tensors and composition output. `save_memory_level=1` uses BF16 tensors for these optimizer operations and composition output. Both levels default to BF16 stored Adam moments. Explicit dtype options override preset defaults.
 
-All 19 official Learn2Reg OASIS validation pairs (20 native T1 MRI scans), 114 registrations. Native array shape 192×224×160; compositive Greedy; scales 4/2/1; iterations 200/100/50; rectangular LNCC window 7; LR 0.25; gradient sigma 1.0; warp sigma 0.25; compose_n=1; scaledown=True; Adam beta1=0.1/beta2=0.99; INT8 stochastic seed 17. Labels are used only for evaluation.
+Images stay BF16 for every row. Spatial coordinates/interpolation register arithmetic and the common LNCC loss use FP32 at both levels. Floating fields retain gradients in their own dtype, so FP32 fields keep FP32 gradient buffers even at level 1 and convert them to BF16 for optimizer operations. At level 1, their BF16 composition output is copied into FP32 field storage. The FP32-field rows are field-storage comparisons, not fully FP32 optimizers; set `state_dtype=torch.float32` explicitly for fully FP32 Adam at level 0.
 
-Dice is the mean over 35 foreground labels and then pairs using a common FP32 nearest-neighbor reference sampler. Folding is the mean negative-Jacobian percentage inside fixed brain labels after reconstructing the field in BF16, excluding two boundary voxels. Fields are already native resolution: no extra spatial upsampling is performed.
+See [the API and dtype table](../int8_displacements.md#memory-presets) for every tensor dtype.
 
-**Peak memory is the worst absolute PyTorch allocated peak during `optimize()` across pairs.** The counter is reset immediately before optimization and captured before BF16 reconstruction, label propagation or Jacobian evaluation. Resident benchmark inputs and optimizer state are included; evaluation, unused allocator cache and CUDA context memory are excluded. Times are synchronized optimization-only means.
+## Dice and peak memory
 
-| Optimizer | Displacement | Mean Dice | Folding after BF16 (%) | Peak allocated (MiB) | Optimize (s) |
+Dice is macro Dice over 35 foreground labels and then pairs, evaluated using the learned displacement field and a common FP32 nearest-neighbor reference sampler. Peak is the worst absolute PyTorch allocated peak **during `optimize()` only** across the 19 pairs. Counters are reset immediately before optimization and captured before reconstruction, label propagation or Jacobian evaluation. Resident benchmark inputs and optimizer state are included; evaluation, unused allocator cache and CUDA context memory are excluded.
+
+| Optimizer | Field | Level 0 Dice | Level 0 peak (MiB) | Level 1 Dice | Level 1 peak (MiB) |
 |---|---|---:|---:|---:|---:|
-| SGD | BF16 | 0.7914 | 0.125169 | 807.9 | 1.851 |
-| SGD | INT8, amax=0.25 | 0.7917 | 0.566987 | 777.7 | 1.845 |
-| SGD | INT8, amax=0.5 | 0.7864 | 1.736974 | 777.7 | 1.856 |
-| Adam | BF16 | 0.7811 | 0.000000 | 887.4 | 1.905 |
-| Adam | INT8, amax=0.25 | 0.7638 | 0.000022 | 857.7 | 1.903 |
-| Adam | INT8, amax=0.5 | 0.7561 | 0.001185 | 857.7 | 1.912 |
+| SGD | INT8, amax=0.25 | 0.786198 | 777.72 | 0.789979 | 777.72 |
+| SGD | BF16 | 0.787878 | 887.00 | 0.791717 | 807.25 |
+| SGD | FP32 | 0.787853 | 935.61 | 0.790826 | 856.46 |
+| Adam | INT8, amax=0.25 | 0.788141 | 856.47 | 0.763300 | 856.47 |
+| Adam | BF16 | 0.787025 | 964.86 | 0.781567 | 886.11 |
+| Adam | FP32 | 0.790194 | 1014.36 | 0.781405 | 935.32 |
 
-**SGD at amax=0.25 remains comparable to BF16 fields. Adam does not:** INT8 loses 1.73 Dice percentage points at amax=0.25 and 2.50 points at amax=0.5 relative to the matched BF16-field baseline. A general accuracy-parity claim is therefore not supported for BF16 Adam updates under these settings. Each pair/configuration has one CUDA run, with no deterministic-algorithm guarantee or label-based tuning.
+Level-0 INT8 Adam is comparable to the BF16-field baseline under these settings (0.7881 versus 0.7870). Level-1 INT8 Adam drops to 0.7633 versus 0.7816 for BF16 fields, a 1.83 Dice-percentage-point difference. INT8 peak memory is unchanged between the levels for both optimizers because their overall peaks occur during loss evaluation inside optimization. For these settings, level 1 therefore provides no measured INT8 peak-memory benefit and reduces Adam accuracy. There is no blanket accuracy-parity claim for level 1.
 
-Every raw record was checked for BF16 retained gradients, BF16 update dtype, BF16 Adam m/v, native moment storage of 78.75 MiB for both vectors combined, and the complete 200/100/50 schedule.
+Level-0 SGD INT8 is 0.7862 versus 0.7879 for BF16; level-1 SGD INT8 is 0.7900 versus 0.7917. Each pair/configuration has one CUDA run, with no deterministic-algorithm guarantee or label-based tuning. Small differences from earlier runs should not be treated as repeated-run statistics.
+
+## Folding after BF16 reconstruction
+
+Fields are already at native resolution, so reconstruction converts values to BF16 without spatial upsampling. Folding is the negative-Jacobian percentage within the fixed brain foreground, excluding two boundary voxels. Coordinates and finite differences are evaluated in FP32 after BF16 rounding. Dice above uses the learned field before this optional evaluation conversion.
+
+| Optimizer | Field | Level 0 folding (%) | Level 1 folding (%) |
+|---|---|---:|---:|
+| SGD | INT8, amax=0.25 | 1.104337 | 0.567969 |
+| SGD | BF16 | 0.058825 | 0.122186 |
+| SGD | FP32 | 0.023083 | 0.124540 |
+| Adam | INT8, amax=0.25 | 0.000827 | 0.000052 |
+| Adam | BF16 | 0.000000 | 0.000000 |
+| Adam | FP32 | 0.000000 | 0.000000 |
 
 ## Memory breakdown
 
-A first-pair profile measured the components coexisting at the actual native-resolution loss-forward peak. It tracks prior-scale field/gradient lifetimes through weak references. The residual is the remaining live allocation total at that peak, not a sum of temporary maxima from different phases.
+A separate instrumented first-pair run measured allocations coexisting at each actual loss-forward peak. These are first-pair profile totals, not the worst-over-19 peaks above; instrumentation/allocation order can produce small workspace differences. Every row includes 131.25 MiB of resident benchmark inputs. The residual records other live workspaces at the same peak, rather than adding temporary maxima from different phases.
 
-| Allocation at peak (MiB) | SGD BF16 | SGD INT8 | Adam BF16 | Adam INT8 |
-|---|---:|---:|---:|---:|
-| Benchmark inputs | 131.25 | 131.25 | 131.25 | 131.25 |
-| Stored displacement | 39.38 | 19.69 | 39.38 | 19.69 |
-| Cached identity grid | 0.00 | 0.00 | 0.00 | 0.00 |
-| Adam moments / SGD momentum | 0.00 | 0.00 | 78.75 | 78.75 |
-| Prior-scale field and gradient still live | 9.84 | 0.00 | 9.84 | 0.00 |
-| Other live loss/sampling workspaces | 626.78 | 626.78 | 628.14 | 628.03 |
-| **Total first-pair peak** | **807.25** | **777.72** | **887.36** | **857.72** |
+| Optimizer | Field | Level | Field MiB | Identity grid MiB | Moments MiB | Prior-scale field/grad MiB | Other workspaces MiB | Total peak MiB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| SGD | BF16 | 0 | 39.38 | 78.75 | 0.00 | 9.84 | 627.78 | 887.00 |
+| SGD | FP32 | 0 | 78.75 | 78.75 | 0.00 | 19.69 | 627.58 | 936.02 |
+| SGD | INT8 | 0 | 19.69 | 0.00 | 0.00 | 0.00 | 626.78 | 777.72 |
+| SGD | BF16 | 1 | 39.38 | 0.00 | 0.00 | 9.84 | 626.78 | 807.25 |
+| SGD | FP32 | 1 | 78.75 | 0.00 | 0.00 | 19.69 | 626.78 | 856.46 |
+| SGD | INT8 | 1 | 19.69 | 0.00 | 0.00 | 0.00 | 626.78 | 777.72 |
+| Adam | BF16 | 0 | 39.38 | 78.75 | 78.75 | 9.84 | 626.89 | 964.86 |
+| Adam | FP32 | 0 | 78.75 | 78.75 | 78.75 | 19.69 | 627.58 | 1014.77 |
+| Adam | INT8 | 0 | 19.69 | 0.00 | 78.75 | 0.00 | 626.78 | 856.47 |
+| Adam | BF16 | 1 | 39.38 | 0.00 | 78.75 | 9.84 | 626.89 | 886.11 |
+| Adam | FP32 | 1 | 78.75 | 0.00 | 78.75 | 19.69 | 626.89 | 935.32 |
+| Adam | INT8 | 1 | 19.69 | 0.00 | 78.75 | 0.00 | 626.78 | 856.47 |
 
-Both paths use the same fused composition implementation and generate coordinates in registers, so neither caches a full identity grid. The saving is approximately 19.69 MiB from displacement storage plus 9.84 MiB from avoiding a retained prior-scale dense field/gradient, with small workspace differences. The earlier approximately 109 MiB saving included eliminating a grid from a different BF16 fallback path and is not the matched BF16-update saving.
+- At level 0, INT8 saves 19.69 MiB of field storage relative to BF16, 78.75 MiB of cached identity-grid storage, and 9.84 MiB of prior-scale field/gradient retention, plus small workspace differences. Both SGD and Adam show this pattern. Relative to FP32 fields, the corresponding field and prior-scale savings are 59.06 and 19.69 MiB.
+- At level 1, both paths use the same fused composition implementation without a cached identity grid. INT8 versus BF16 therefore saves approximately 19.69 + 9.84 = 29.53 MiB, with small workspace differences. INT8 versus FP32 saves approximately 59.06 + 19.69 = 78.75 MiB.
+- Switching levels removes FP32 update/moment promotion buffers during optimizer steps, but those temporaries do not determine the global peak here. BF16/FP32 floating paths also stop retaining an identity grid at level 1; INT8 already avoids that grid at level 0.
+- Current retained gradients are 39.375 MiB for INT8/BF16 fields and 78.75 MiB for FP32 fields. They are allocated after the measured loss-forward peaks. Stored Adam moments total 78.75 MiB at both levels and all field dtypes; SGD uses no momentum in this benchmark. FP32 LNCC workspaces dominate the residual.
 
-Current retained gradients are 39.375 MiB in both paths; Adam moments total 78.75 MiB in both. Those after-backward gradient buffers do not coexist with the measured loss-forward peak. The FP32 LNCC workspaces dominate total allocation.
+## Settings and reproduction
 
-## Configuration and reproduction
+Native array shape 192×224×160; compositive Greedy; scales 4/2/1; iterations 200/100/50; rectangular LNCC window 7; LR 0.25; gradient sigma 1.0; warp sigma 0.25; compose_n=1; scaledown=True; Adam beta1=0.1/beta2=0.99; INT8 stochastic seed 17. Labels are used only for evaluation. Both GPUs were RTX 6000 Ada; this sweep used the standalone extension with the original fused-ops backend disabled.
 
 ```python
 registration = GreedyRegistration(
     ...,
     optimizer="Adam",
-    optimizer_params={"update_dtype": torch.bfloat16, "state_dtype": torch.bfloat16},
-    dtype=torch.float32,  # spatial geometry
-    displacement_dtype=torch.int8,  # use torch.bfloat16 for the matched baseline
-    displacement_grad_dtype=torch.bfloat16,
-    displacement_amax=0.25,
+    save_memory_level=0,  # default; use 1 for BF16 optimizer tensors
+    dtype=torch.float32,  # geometry
+    displacement_dtype=torch.int8,  # or torch.bfloat16 / torch.float32
+    displacement_amax=0.25,  # default; user configurable
 )
 ```
 
 ```bash
-python -m scripts.benchmark_int8_oasis --dataset /path/to/OASIS --displacement-grad-dtype bfloat16 --adam-state-dtype bfloat16 --optimizer-update-dtype bfloat16 --output /tmp/oasis-matched-bf16-updates
-python -m scripts.report_int8_oasis /tmp/oasis-matched-bf16-updates
-python -m scripts.profile_int8_memory --dataset /path/to/OASIS --optimizer-update-dtype bfloat16 --adam-state-dtype bfloat16 --output /tmp/bf16-update-memory.json
+python -m scripts.benchmark_int8_oasis --dataset /path/to/OASIS --no-slices --output /tmp/oasis-memory-levels
+python -m scripts.report_int8_oasis /tmp/oasis-memory-levels
+python -m scripts.profile_int8_memory --dataset /path/to/OASIS --output /tmp/memory-levels-profile.json
 ```
 
-Use different GPUs with `--part 0 --parts 2` and `--part 1 --parts 2` to shard validation. Metadata/source hashes prevent mixing configurations; JSONL checkpoints permit resume. The dataset must already be available under the applicable OASIS/Learn2Reg access terms.
+Use different GPUs with `--part 0 --parts 2` and `--part 1 --parts 2` to shard validation. Metadata/source hashes prevent mixing configurations; JSONL checkpoints permit resume. Reporting verifies all 228 configurations/pairs, full iteration schedules and the actual retained gradient, moment and update dtypes. The dataset must already be available under the applicable OASIS/Learn2Reg access terms. No dataset images or private raw reports are published in the PR.
 
-## Implementation checks
+## Validation
 
-The focused suite passed all 364 tests with both the standalone extension and the installed extension backend.
-
-- Composition reads BF16 increments and INT8/BF16/FP32 fields directly; its output has the update dtype.
-- INT8 encoding reads the BF16 composition result directly, without a full FP32 input copy.
-- BF16 optimizer steps are checked with TorchDispatch allocation assertions that reject full-field FP32 outputs, plus a BF16-tensor numerical Adam reference.
-- Geometry, spatial interpolation and common LNCC loss precision remain explicitly separate from optimizer tensor precision.
+All 398 focused tests passed with the standalone extension and again with the installed extension backend. These include forward/backward dtype combinations, BF16 tensor-reference Adam, no-full-field-FP32 allocation assertions in BF16 optimizer steps, preset equivalence to explicit dtype settings across all three field types and both optimizers, Greedy/SyN forwarding, default bounds, explicit overrides, resize/reset/cycle handling and upstream SVF regressions.

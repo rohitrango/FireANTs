@@ -49,12 +49,17 @@ class CompositiveWarp(nn.Module, AbstractDeformation):
                 freeform: bool = False,
                 dtype: torch.dtype = torch.float32,
                 displacement_dtype: Optional[torch.dtype] = None,
-                displacement_amax: float = 0.5,
+                displacement_amax: float = 0.25,
                 displacement_rounding: str = 'stochastic',
                 displacement_seed: int = 0,
                 displacement_grad_dtype: Optional[torch.dtype] = None,
+                save_memory_level: int = 0,
                 ) -> None:
         super().__init__()
+        if type(save_memory_level) is not int or save_memory_level not in (0, 1):
+            raise ValueError('save_memory_level must be 0 or 1')
+        self.save_memory_level = save_memory_level
+        optimizer_params = deepcopy(optimizer_params)
         self.num_images = num_images = max(fixed_images.size(), moving_images.size())
         spatial_dims = fixed_images.shape[2:]  # [H, W, [D]]
         self.n_dims = len(spatial_dims)  # number of spatial dimensions
@@ -74,6 +79,16 @@ class CompositiveWarp(nn.Module, AbstractDeformation):
         if displacement_dtype not in (torch.float32, torch.bfloat16, torch.float64, torch.float16, torch.int8):
             raise ValueError('unsupported displacement_dtype')
         self.quantized = displacement_dtype == torch.int8
+        if optimizer.lower() in ('sgd', 'adam') and displacement_dtype in (torch.int8, torch.bfloat16, torch.float32):
+            # Presets reproduce the mixed-precision and BF16-update experiments.
+            # Explicit dtype options remain available as independent overrides.
+            optimizer_params.setdefault('update_dtype', torch.float32 if save_memory_level == 0 else torch.bfloat16)
+            if optimizer.lower() == 'adam':
+                optimizer_params.setdefault('state_dtype', torch.bfloat16)
+            if self.quantized and displacement_grad_dtype is None:
+                displacement_grad_dtype = torch.bfloat16
+        elif save_memory_level:
+            raise ValueError('save_memory_level=1 requires compositive SGD/Adam with INT8, BF16 or FP32 fields')
         if not self.quantized and displacement_grad_dtype not in (None, displacement_dtype):
             raise ValueError('floating displacement parameters require a matching displacement_grad_dtype')
         if self.quantized:

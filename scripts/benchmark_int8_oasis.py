@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resumable native-resolution INT8/BF16 comparison on OASIS registration_val.
+"""Resumable INT8/BF16/FP32 memory-level comparison on OASIS registration_val.
 
 Uses an existing authorized Learn2Reg/OASIS dataset; its data use agreement and
 citation requirements remain applicable. Labels are used only after registration.
@@ -30,13 +30,14 @@ from fireants.registration.greedy import GreedyRegistration
 
 
 CONFIGS = [
-    {"name": f"{optimizer.lower()}-{suffix}", "optimizer": optimizer,
-     "displacement_dtype": dtype, "amax": amax}
+    {"name": f"{optimizer.lower()}-level{level}-{suffix}", "optimizer": optimizer,
+     "save_memory_level": level, "displacement_dtype": dtype, "amax": amax}
     for optimizer in ("SGD", "Adam")
+    for level in (0, 1)
     for suffix, dtype, amax in (
         ("bf16", "bfloat16", None),
+        ("fp32", "float32", None),
         ("int8-025", "int8", 0.25),
-        ("int8-050", "int8", 0.5),
     )
 ]
 
@@ -169,20 +170,24 @@ def run_configuration(images, arrays, initial, config, pair_index, args):
     gc.collect()
     torch.manual_seed(args.seed)
     loss = FloatLNCC(args.cc_kernel_size)
-    options = {"scaledown": True, "compose_n": 1,
-               "update_dtype": getattr(torch, args.optimizer_update_dtype)}
+    options = {"scaledown": True, "compose_n": 1}
+    if args.optimizer_update_dtype is not None:
+        options["update_dtype"] = getattr(torch, args.optimizer_update_dtype)
     if config["optimizer"] == "Adam":
-        options.update(beta1=0.1, beta2=0.99, state_dtype=getattr(torch, args.adam_state_dtype))
+        options.update(beta1=0.1, beta2=0.99)
+        if args.adam_state_dtype is not None:
+            options["state_dtype"] = getattr(torch, args.adam_state_dtype)
     baseline_memory = torch.cuda.memory_allocated()
     registration = GreedyRegistration(
         args.scales, args.iterations, images["fixed"], images["moving"],
         loss_type="custom", custom_loss=loss, optimizer=config["optimizer"],
         optimizer_lr=args.lr, optimizer_params=options,
         dtype=torch.float32, displacement_dtype=getattr(torch, config["displacement_dtype"]),
-        displacement_amax=config["amax"] if config["amax"] is not None else 0.5,
+        displacement_amax=config["amax"] if config["amax"] is not None else 0.25,
+        save_memory_level=config["save_memory_level"],
         displacement_rounding="stochastic", displacement_seed=args.seed,
         displacement_grad_dtype=(getattr(torch, args.displacement_grad_dtype)
-                                 if config["displacement_dtype"] == "int8" else None),
+                                 if config["displacement_dtype"] == "int8" and args.displacement_grad_dtype else None),
         smooth_grad_sigma=args.smooth_grad_sigma, smooth_warp_sigma=args.smooth_warp_sigma,
         progress_bar=False, blur=True,
         # Run the complete predeclared schedule for an equal iteration budget.
@@ -237,7 +242,12 @@ def run_configuration(images, arrays, initial, config, pair_index, args):
             "peak_allocated_bytes": peak_memory,
             "peak_reserved_bytes": peak_reserved,
             "peak_allocated_increment_bytes": peak_memory - baseline_memory,
-            "field_storage_bytes": displacement.numel() * (1 if config["displacement_dtype"] == "int8" else 2),
+            "field_storage_bytes": registration.warp.warp.values.untyped_storage().nbytes()
+                                   if config["displacement_dtype"] == "int8"
+                                   else registration.warp.warp.untyped_storage().nbytes(),
+            "save_memory_level": registration.warp.save_memory_level,
+            "displacement_dtype": str(registration.warp.warp.dtype),
+            "displacement_amax": registration.warp.warp.amax if config["displacement_dtype"] == "int8" else None,
             "adam_moment_dtypes": [str(getattr(registration.warp.optimizer, name).dtype)
                                    for name in ("exp_avg", "exp_avg_sq")]
                                   if config["optimizer"] == "Adam" else None,
@@ -280,7 +290,7 @@ def metadata_for(args, manifest_path, manifest, pairs):
         "fireants/losses/cc.py",
     )
     return {
-        "benchmark": "oasis-native-int8-vs-bf16-v2-bf16-reconstruction",
+        "benchmark": "oasis-native-field-dtypes-memory-levels-v3",
         "manifest_path": str(manifest_path), "manifest_sha256": sha256(manifest_path),
         "dataset_name": manifest.get("name"), "dataset_release": manifest.get("release"),
         "dataset_description": manifest.get("description"), "dataset_license": manifest.get("licence"),
@@ -306,7 +316,9 @@ def metadata_for(args, manifest_path, manifest, pairs):
             "Native full-resolution images; labels used only for evaluation, never optimization or tuning.",
             "Macro Dice over labels1..35 with nearest-neighbor FP32 reference sampling; background excluded.",
             "Jacobian metrics exclude a two-voxel boundary; foreground also requires fixed label>0.",
-            "BF16 fields are unbounded; INT8 fields saturate at the configured amax.",
+            "BF16/FP32 fields are unbounded; INT8 fields saturate at amax=0.25.",
+            "Level 0 defaults to FP32 update tensors; level 1 to BF16. Both default to BF16 Adam moment storage and INT8 gradients.",
+            "Floating parameter gradients retain their field dtype, including FP32 gradients with level-1 FP32 fields.",
             "One run per pair/configuration; timings are validation measurements, not repeated throughput estimates.",
         ],
     }
@@ -372,9 +384,12 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("/tmp/fireants-int8/oasis"))
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--image-dtype", choices=("bfloat16", "float32"), default="bfloat16")
-    parser.add_argument("--displacement-grad-dtype", choices=("float32", "bfloat16"), default="float32")
-    parser.add_argument("--adam-state-dtype", choices=("float32", "bfloat16"), default="float32")
-    parser.add_argument("--optimizer-update-dtype", choices=("float32", "bfloat16"), default="float32")
+    parser.add_argument("--displacement-grad-dtype", choices=("float32", "bfloat16"), default=None,
+                        help="override the INT8 gradient preset (BF16 at both levels)")
+    parser.add_argument("--adam-state-dtype", choices=("float32", "bfloat16"), default=None,
+                        help="override the Adam moment-storage preset (BF16 at both levels)")
+    parser.add_argument("--optimizer-update-dtype", choices=("float32", "bfloat16"), default=None,
+                        help="override level 0 FP32 / level 1 BF16 optimizer updates")
     parser.add_argument("--config", nargs="+", choices=[config["name"] for config in CONFIGS])
     parser.add_argument("--pair-start", type=int, default=0)
     parser.add_argument("--pair-stop", type=int)

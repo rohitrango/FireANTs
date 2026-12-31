@@ -34,16 +34,20 @@ def profile(config, args, images, arrays):
     gc.collect()
     torch.manual_seed(args.seed)
     loss = FloatLNCC(7)
-    options = {"scaledown": True, "compose_n": 1,
-               "update_dtype": getattr(torch, args.optimizer_update_dtype)}
+    options = {"scaledown": True, "compose_n": 1}
+    if args.optimizer_update_dtype is not None:
+        options['update_dtype'] = getattr(torch, args.optimizer_update_dtype)
     if config["optimizer"] == "Adam":
-        options.update(beta1=0.1, beta2=0.99, state_dtype=getattr(torch, args.adam_state_dtype))
+        options.update(beta1=0.1, beta2=0.99)
+        if args.adam_state_dtype is not None:
+            options['state_dtype'] = getattr(torch, args.adam_state_dtype)
     registration = GreedyRegistration(
         [4, 2, 1], [200, 100, 50], images["fixed"], images["moving"],
         loss_type="custom", custom_loss=loss, optimizer=config["optimizer"],
         optimizer_lr=0.25, optimizer_params=options, dtype=torch.float32,
         displacement_dtype=getattr(torch, config["displacement_dtype"]),
-        displacement_amax=config["amax"] or 0.5,
+        displacement_amax=config["amax"] or 0.25,
+        save_memory_level=config['save_memory_level'],
         displacement_rounding="stochastic", displacement_seed=args.seed,
         displacement_grad_dtype=(getattr(torch, config["gradient_dtype"])
                                  if config["displacement_dtype"] == "int8" else None),
@@ -138,8 +142,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--seed", type=int, default=17)
-    parser.add_argument("--adam-state-dtype", choices=("float32", "bfloat16"), default="float32")
-    parser.add_argument("--optimizer-update-dtype", choices=("float32", "bfloat16"), default="float32")
+    parser.add_argument("--adam-state-dtype", choices=("float32", "bfloat16"), default=None)
+    parser.add_argument("--optimizer-update-dtype", choices=("float32", "bfloat16"), default=None)
     args = parser.parse_args()
     torch.set_num_threads(2)
     sitk.ProcessObject.SetGlobalDefaultNumberOfThreads(2)
@@ -155,21 +159,15 @@ def main():
               "original_fused_ops_enabled": fireants_interpolator.use_ffo,
               "window": "optimize only; no evaluation", "results": []}
     for config in CONFIGS:
-        if config["amax"] == 0.5:
-            continue
-        gradient_dtypes = (("float32", "bfloat16")
-                           if config["displacement_dtype"] == "int8" and args.optimizer_update_dtype != "bfloat16"
-                           else ("bfloat16",))
-        for gradient_dtype in gradient_dtypes:
-            selected = dict(config, gradient_dtype=gradient_dtype)
-            if config["displacement_dtype"] == "int8":
-                selected["name"] += "-grad-" + gradient_dtype
-            result = profile(selected, args, images, arrays)
-            result["gradient_dtype"] = gradient_dtype
-            report["results"].append(result)
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_text(json.dumps(report, indent=2) + "\n")
-            print(json.dumps(result), flush=True)
+        gradient_dtype = 'float32' if config['displacement_dtype'] == 'float32' else 'bfloat16'
+        selected = dict(config, gradient_dtype=gradient_dtype)
+        result = profile(selected, args, images, arrays)
+        result['gradient_dtype'] = gradient_dtype
+        result['save_memory_level'] = config['save_memory_level']
+        report['results'].append(result)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(report, indent=2) + '\n')
+        print(json.dumps(result), flush=True)
     gc.collect()
 
 

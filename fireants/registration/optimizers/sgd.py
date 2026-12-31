@@ -38,9 +38,13 @@ class WarpSGD:
                  # distributed params
                  rank: int = 0,
                  dim_to_shard: int = 0,
-                 dtype: torch.dtype = torch.float32):
+                 dtype: torch.dtype = torch.float32,
+                 update_dtype: Optional[torch.dtype] = None):
         # init
         self.dtype = dtype
+        if update_dtype not in (None, torch.float32, torch.bfloat16):
+            raise ValueError('update_dtype must be torch.float32 or torch.bfloat16')
+        self.update_dtype = dtype if update_dtype is None else update_dtype
         self.freeform = freeform
         if freeform:
             logger.warning("Freeform warps are not supported yet, setting freeform to False")
@@ -66,7 +70,7 @@ class WarpSGD:
         self.multiply_jacobian = multiply_jacobian
         self.compose_n = compose_n
         self.scaledown = scaledown   # if true, normalize each voxel's gradient by its own norm, not by the image's largest
-        self.velocity = torch.zeros(warp.shape, device=warp.device, dtype=dtype) if momentum > 0 else None
+        self.velocity = torch.zeros(warp.shape, device=warp.device, dtype=self.update_dtype) if momentum > 0 else None
         self.permute_imgtov = (0, *range(2, self.n_dims+2), 1)  # [N, HWD, dims] -> [N, HWD, dims] -> [N, dims, HWD]
         self.permute_vtoimg = (0, self.n_dims+1, *range(1, self.n_dims+1))  # [N, dims, HWD] -> [N, HWD, dims]
         self.eps = 1e-10
@@ -107,7 +111,8 @@ class WarpSGD:
 
     def initialize_grid(self, size, grid_copy=None):
         ''' initialize the grid (so that we can use it independent of the grid elsewhere) '''
-        if fireants_interpolator.use_ffo or not isinstance(self.warp, torch.Tensor):
+        if (fireants_interpolator.use_ffo or not isinstance(self.warp, torch.Tensor)
+                or self.update_dtype == torch.bfloat16):
             self.grid = None
         else:
             if grid_copy is None:
@@ -131,7 +136,7 @@ class WarpSGD:
             grid = self.grid
             if grid is None:
                 grid = F.affine_grid(self.affine_init, [self.batch_size, 1, *self.warp.shape[1:-1]], align_corners=True)
-            jac = jacobian_fn(self.warp.data + grid, normalize=True)  # [B, dims, H, W, [D], dims]
+            jac = jacobian_fn(self.warp.data + grid, normalize=True).to(u.dtype)  # [B, dims, H, W, [D], dims]
             if self.n_dims == 2:
                 ujac = torch.einsum('bxhwp,bhwp->bhwx', jac, u)
             else:
@@ -142,12 +147,12 @@ class WarpSGD:
         ''' check for momentum, and other things '''
         if self.warp.grad is None:
             return
-        grad = self.warp.grad.data.detach().to(self.dtype)
+        grad = self.warp.grad.data.detach().to(self.update_dtype)
         if self.multiply_jacobian:
             grad = self.augment_jacobian(grad)
         # add weight decay term
         if self.weight_decay > 0:
-            grad.add_(self.warp.data, alpha=self.weight_decay)
+            grad.add_(self.warp.data.to(grad.dtype), alpha=self.weight_decay)
         # add momentum
         if self.momentum > 0:
             if self.velocity is None:
@@ -181,11 +186,12 @@ class WarpSGD:
         # multiply by learning rate
         grad.mul_(-self.lr)
         if self.compose_n > 1:
-            grad = compose_n_warps(grad, self.compose_n, self.affine_init, self.grid)
+            grad = compose_n_warps(grad, self.compose_n, self.affine_init, self.grid,
+                                   direct=self.update_dtype == torch.bfloat16)
         # compositional update
         if self.freeform:
-            grad.add_(self.warp.data)
-        elif not isinstance(self.warp, torch.Tensor):
+            grad.add_(self.warp.data.to(grad.dtype))
+        elif not isinstance(self.warp, torch.Tensor) or self.update_dtype == torch.bfloat16:
             from fireants.interpolator.quantized import compose
             with torch.no_grad():
                 grad = compose(self.warp, grad)

@@ -1,20 +1,20 @@
 # INT8 displacement storage
 
 Compositive Greedy and SyN registration support displacement storage independently
-of image storage. Images can remain BF16 or FP32; coordinate calculations,
-interpolation weights, smoothing and optimizer arithmetic use FP32 in the INT8
-path. Affine matrices remain floating point.
+of image storage. Images can remain BF16 or FP32. Geometry/interpolation uses
+FP32 coordinates and register accumulations; optimizer tensors can separately
+use BF16 or FP32 updates. Affine matrices remain floating point.
 
 ```python
 registration = GreedyRegistration(
     scales=[4, 2, 1], iterations=[200, 100, 50],
     fixed_images=fixed, moving_images=moving,
     optimizer="Adam",                         # state_dtype below is Adam-specific
-    optimizer_params={"state_dtype": torch.bfloat16},  # optional Adam m/v storage
-    dtype=torch.float32,
+    optimizer_params={"update_dtype": torch.bfloat16, "state_dtype": torch.bfloat16},
+    dtype=torch.float32,                       # geometry precision
     displacement_dtype=torch.int8,
     displacement_amax=0.25,                    # default: 0.5
-    displacement_grad_dtype=torch.bfloat16,    # default for INT8: torch.float32
+    displacement_grad_dtype=torch.bfloat16,
     displacement_rounding="stochastic",       # default; "nearest" is also available
     displacement_seed=17,
 )
@@ -37,8 +37,10 @@ bound. Identity coordinates and affine transforms are never stored as INT8.
 
 The owner stores an INT8 buffer and scalar metadata, with no full floating master
 field or residual. Sampling decodes values in registers. Composition computes
-`v(x) + u(x + v(x))` in FP32, reading quantized neighbors directly, and writes a
-separate floating temporary. Quantization follows optional warp smoothing;
+`v(x) + u(x + v(x))` with FP32 coordinate/interpolation register math, reading
+quantized or floating neighbors directly. It reads BF16 increments and writes a
+BF16 composition result in BF16-update mode, without promoting full-field update
+tensors. Quantization reads that BF16 result directly. It follows warp smoothing;
 multiscale resizing interpolates decoded values before encoding once.
 
 Stochastic rounding preserves sub-bin changes in expectation. Nearest rounding
@@ -59,21 +61,32 @@ full FP32 output buffer. Broadcast/shared fields first reduce in an FP32 scratch
 buffer and convert once. Composition backward also uses FP32 scatter accumulation
 before storing the requested gradient dtype. Image gradients retain image dtype.
 
-Gradient smoothing and update arithmetic use FP32. Adam moment storage defaults
-to the registration compute dtype (normally FP32); set
-`optimizer_params={"state_dtype": torch.bfloat16}` to store both `m` and `v` in
-BF16 too. Moments are promoted temporarily for the FP32 moment/update calculation,
-then rounded back to their storage dtype; no persistent FP32 moment master is
-kept. A BF16 stored gradient is promoted when those calculations need it. Floating trainable displacement
-parameters follow PyTorch's requirement that their gradients have the same dtype
-as the parameter; the independent gradient option is intended for INT8 ownership.
+`optimizer_params={"update_dtype": torch.bfloat16}` selects BF16 optimizer tensor
+arithmetic: gradient smoothing, moment updates, bias-correction intermediates,
+normalization and increment tensors remain BF16. Adam moment storage defaults to
+that update dtype; `state_dtype=torch.bfloat16` can also be supplied explicitly.
+No FP32 gradient or moment promotion buffers are created in the matched BF16
+mode. SGD momentum follows the selected update dtype too.
+
+Selecting only `state_dtype=torch.bfloat16` while retaining FP32 updates is a
+different, mixed-precision mode: BF16 moments are temporarily promoted for FP32
+updates. Results for that mode must not be described as BF16 optimizer arithmetic.
+Without an explicit update dtype, the legacy registration dtype selects update
+precision. INT8 gradient storage defaults to the selected update precision.
+Floating trainable displacement parameters follow PyTorch's requirement that
+their gradients match parameter dtype; choose BF16 field storage or INT8 with
+BF16 gradients for the matched BF16 comparison.
+
+The OASIS benchmark keeps the same FP32 LNCC loss and FP32 spatial-coordinate
+arithmetic on both sides. Its BF16 label refers specifically to optimizer update,
+gradient and moment tensors. Kernel-internal accumulations and spatial backward
+scatter scratch can use FP32; retained displacement gradients remain BF16.
 
 A native OASIS three-component gradient uses 78.75 MiB in FP32 or 39.375 MiB in
 BF16. This does not imply the same reduction in overall peak memory: the measured
 benchmark peaks occur during the LNCC forward pass, before the retained gradient
 exists. See the [OASIS results and memory breakdown](benchmarks/int8_oasis.md).
-BF16 moment storage halves `m`/`v` from 157.50 to 78.75 MiB at the same resolution
-and reduces the measured INT8 Adam optimization peak from 935.22 to 856.47 MiB.
+BF16 moment storage halves `m`/`v` from 157.50 to 78.75 MiB at the same resolution.
 
 ## Supported operations and limits
 
@@ -110,6 +123,7 @@ python -m pytest tests/test_int8_sampler.py tests/test_int8_composer.py tests/te
 python -m scripts.benchmark_int8_oasis --dataset /path/to/OASIS --output /tmp/oasis-int8
 python -m scripts.benchmark_int8_oasis --dataset /path/to/OASIS --displacement-grad-dtype bfloat16 --output /tmp/oasis-int8-bf16-grad
 python -m scripts.benchmark_int8_oasis --dataset /path/to/OASIS --displacement-grad-dtype bfloat16 --adam-state-dtype bfloat16 --config adam-int8-025 adam-int8-050 --output /tmp/oasis-int8-bf16-grad-moments
+python -m scripts.benchmark_int8_oasis --dataset /path/to/OASIS --displacement-grad-dtype bfloat16 --adam-state-dtype bfloat16 --optimizer-update-dtype bfloat16 --output /tmp/oasis-matched-bf16-updates
 python -m scripts.profile_int8_memory --dataset /path/to/OASIS --output /tmp/int8-memory.json
 ```
 

@@ -141,3 +141,53 @@ def test_composition_and_quantize_follow_current_stream(shape):
     torch.testing.assert_close(grad_u, u.grad, atol=3e-6, rtol=3e-5)
     torch.testing.assert_close(grad_update, update_ref.grad, atol=3e-6, rtol=3e-5)
     torch.testing.assert_close(encoded, (actual / (0.25 / 127)).clamp(-127, 127).round().to(torch.int8))
+
+
+@pytest.mark.parametrize("shape", [(2, 7, 9, 2), (2, 5, 7, 9, 3)])
+@pytest.mark.parametrize("field_dtype", [torch.int8, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("update_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("align_corners", [False, True])
+def test_composition_independent_field_and_update_dtypes(
+        shape, field_dtype, update_dtype, align_corners):
+    torch.manual_seed(143)
+    amax = 0.25
+    if field_dtype == torch.int8:
+        field = torch.randint(-127, 128, shape, device="cuda", dtype=field_dtype)
+        decoded = field.float() * (amax / 127)
+    else:
+        field = (torch.randn(shape, device="cuda") * 0.2).to(field_dtype)
+        decoded = field.float()
+    update = (torch.randn(shape, device="cuda") * 0.27 + 0.0031).to(update_dtype)
+    decoded.requires_grad_()
+    update_ref = update.float().detach().requires_grad_()
+    expected = _compose_reference(decoded, update_ref, align_corners).to(update_dtype)
+    # BF16 output gradients arrive rounded to BF16; the low-level backward
+    # accepts their FP32 representation and accumulates both gradients in FP32.
+    grad_output = torch.randn_like(update)
+    expected.backward(grad_output)
+    actual = _ops().compose_forward(field, update, amax, align_corners)
+    grad_field, grad_update = _ops().compose_backward(
+        grad_output.float(), field, update, amax, align_corners)
+    assert actual.dtype == update_dtype
+    assert grad_field.dtype == grad_update.dtype == torch.float32
+    tolerance = 0.004 if update_dtype == torch.bfloat16 else 3e-6
+    torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)
+    torch.testing.assert_close(grad_field, decoded.grad, atol=5e-6, rtol=4e-5)
+    torch.testing.assert_close(grad_update, update_ref.grad, atol=7e-6, rtol=4e-5)
+
+
+@pytest.mark.parametrize("shape", [(1, 8, 10, 2), (1, 4, 6, 8, 3)])
+@pytest.mark.parametrize("stochastic", [False, True])
+@pytest.mark.parametrize("amax", [0.25, 0.5])
+def test_quantize_bfloat16_reads_identical_values_without_promotion(shape, stochastic, amax):
+    torch.manual_seed(241)
+    field = (torch.randn(shape, device="cuda") * amax).to(torch.bfloat16)
+    field.flatten()[:4] = torch.tensor([-2 * amax, -amax, amax, 2 * amax], device="cuda")
+    actual = _ops().quantize(field, amax, stochastic, 12345, 8)
+    expected = _ops().quantize(field.float(), amax, stochastic, 12345, 8)
+    assert actual.dtype == torch.int8
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(actual.flatten()[:4], torch.tensor(
+        [-127, -127, 127, 127], device="cuda", dtype=torch.int8))
+    if stochastic:
+        torch.testing.assert_close(actual, _ops().quantize(field, amax, True, 12345, 8))

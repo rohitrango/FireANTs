@@ -111,7 +111,10 @@ def main():
              "(20 brains, OASIS_0395 through OASIS_0414). No pairs or failed runs were excluded.", "",
              "These are actual affinely aligned 3D T1 brain MRIs from the workstation's existing Learn2Reg/OASIS dataset, "
              "not the earlier camera image or a synthetic volume. Dataset provenance and manifest/source hashes are in `metadata.json`.", "",
-             "Settings: native 192×224×160 voxels, BF16 images, FP32 coordinates/loss/optimizer state, "
+             "Settings: native 192×224×160 voxels, BF16 images, FP32 coordinates/loss, "
+             f"{metadata.get('optimizer_update_dtype', 'float32')} optimizer-update tensors, "
+             f"{metadata.get('adam_state_dtype', 'float32')} Adam moments, "
+             f"{metadata.get('int8_displacement_grad_dtype', 'float32')} INT8 displacement gradients, "
              "compositive Greedy registration, scales 4/2/1, iterations 200/100/50, rectangular LNCC window 7, "
              "LR 0.25, gradient sigma 1.0, warp sigma 0.25, compose_n=1, scaledown=True, "
              "Adam beta1=0.1/beta2=0.99. No affine optimization or label-based tuning. "

@@ -84,7 +84,7 @@ class CompositiveWarp(nn.Module, AbstractDeformation):
             self.warp = QuantizedDisplacement(
                 [num_images, *spatial_dims, self.n_dims], fixed_images.device,
                 amax=displacement_amax, rounding=displacement_rounding, seed=displacement_seed,
-                gradient_dtype=displacement_grad_dtype or torch.float32)
+                gradient_dtype=displacement_grad_dtype or optimizer_params.get('update_dtype') or torch.float32)
         else:
             warp = torch.zeros([num_images, *spatial_dims, self.n_dims], dtype=displacement_dtype, device=fixed_images.device)
             self.register_parameter('warp', nn.Parameter(warp))
@@ -92,6 +92,7 @@ class CompositiveWarp(nn.Module, AbstractDeformation):
         # attach grad hook if smooothing of the gradient is required
         self.smoothing_grad_sigma = smoothing_grad_sigma
         self.compute_dtype = dtype
+        self.gradient_compute_dtype = optimizer_params.get('update_dtype') or dtype
         if smoothing_grad_sigma > 0:
             self.smoothing_grad_gaussians = [gaussian_1d(s, truncated=2) for s in (torch.zeros(self.n_dims, device=fixed_images.device, dtype=dtype) + smoothing_grad_sigma)]
         self.attach_grad_hook()
@@ -119,7 +120,7 @@ class CompositiveWarp(nn.Module, AbstractDeformation):
     def attach_grad_hook(self):
         ''' attack the grad hook to the velocity field if needed '''
         if self.smoothing_grad_sigma > 0 and not self.quantized:
-            compute_dtype = self.compute_dtype
+            compute_dtype = self.gradient_compute_dtype
             gaussians = self.smoothing_grad_gaussians
             def hook(grad):
                 return grad_smoothing_hook(grad.to(compute_dtype), gaussians).to(grad.dtype)
@@ -138,7 +139,7 @@ class CompositiveWarp(nn.Module, AbstractDeformation):
     def step(self, loss: Optional[torch.Tensor] = None):
         if self.quantized and self.smoothing_grad_sigma > 0 and self.warp.grad is not None:
             self.warp.grad = grad_smoothing_hook(
-                self.warp.grad.to(self.compute_dtype), self.smoothing_grad_gaussians).to(self.warp.gradient_dtype)
+                self.warp.grad.to(self.gradient_compute_dtype), self.smoothing_grad_gaussians).to(self.warp.gradient_dtype)
         self.optimizer.step(loss)
 
     def get_warp(self):

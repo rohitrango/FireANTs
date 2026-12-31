@@ -98,12 +98,14 @@ class QuantizedDisplacement(nn.Module):
     def encode_(self, field):
         if tuple(field.shape) != tuple(self.shape) or field.device != self.device:
             raise ValueError("displacement update must match field shape and device")
-        field = field.detach().float().contiguous()
+        field = field.detach().contiguous()
+        if field.dtype not in (torch.float32, torch.bfloat16):
+            field = field.float()
         if field.is_cuda:
             encoded = _ops().quantize(field, self.amax, self.rounding == "stochastic",
                                       int(self._seed), int(self._step))
         else:
-            scaled = (field / (self.amax / 127.0)).clamp(-127, 127)
+            scaled = (field.float() / (self.amax / 127.0)).clamp(-127, 127)
             if self.rounding == "nearest":
                 encoded = scaled.round().to(torch.int8)
             else:

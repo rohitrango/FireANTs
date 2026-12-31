@@ -127,28 +127,37 @@ class _Compose(torch.autograd.Function):
     @staticmethod
     def forward(ctx, trigger, values, update, owner, align):
         ctx.save_for_backward(values, update)
-        ctx.owner, ctx.align, ctx.amax = owner, align, owner.amax
-        ctx.generation = owner._generation
-        return _ops().compose_forward(values, update, owner.amax, align)
+        ctx.owner, ctx.align = owner, align
+        ctx.amax = owner.amax if owner is not None else 1.0
+        ctx.generation = owner._generation if owner is not None else None
+        return _ops().compose_forward(values, update, ctx.amax, align)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, gradient):
         values, update = ctx.saved_tensors
-        if ctx.owner._generation != ctx.generation:
+        if ctx.owner is not None and ctx.owner._generation != ctx.generation:
             raise RuntimeError("displacement field was resized after forward")
-        gu, gv = _ops().compose_backward(gradient.contiguous(), values, update, ctx.amax, ctx.align)
-        ctx.owner.accumulate_grad(gu)
-        return gradient.new_zeros(()), None, gv, None, None
+        gu, gv = _ops().compose_backward(gradient.float().contiguous(), values, update, ctx.amax, ctx.align)
+        if ctx.owner is not None:
+            ctx.owner.accumulate_grad(gu)
+        return (gradient.new_zeros((), dtype=torch.float32) if ctx.needs_input_grad[0] else None,
+                gu.to(values.dtype) if ctx.owner is None and ctx.needs_input_grad[1] else None,
+                gv.to(update.dtype), None, None)
 
 
 def compose(owner, update, align_corners=True):
-    update = update.float().contiguous()
-    if owner.values.is_cuda:
-        return _Compose.apply(owner._grad_trigger, owner.values, update, owner, align_corners)
+    update = update.contiguous()
+    if update.dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError("composition update must be FP32 or BF16")
+    quantized = not isinstance(owner, torch.Tensor)
+    values = owner.values if quantized else owner.contiguous()
+    if values.is_cuda:
+        trigger = owner._grad_trigger if quantized else update.new_zeros((), dtype=torch.float32)
+        return _Compose.apply(trigger, values, update, owner if quantized else None, align_corners)
     from torch.nn import functional as F
     dims = update.shape[-1]
-    field = owner.decode().movedim(-1, 1)
+    field = (owner.decode() if quantized else values).float().movedim(-1, 1)
     identity = torch.eye(dims, dims + 1, device=update.device)[None].expand(update.shape[0], -1, -1)
     grid = F.affine_grid(identity, [update.shape[0], dims, *update.shape[1:-1]], align_corners=align_corners)
-    return update + F.grid_sample(field, grid + update, align_corners=align_corners).movedim(1, -1)
+    return (update.float() + F.grid_sample(field, grid + update.float(), align_corners=align_corners).movedim(1, -1)).to(update.dtype)

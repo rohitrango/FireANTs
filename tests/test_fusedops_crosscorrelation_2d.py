@@ -15,7 +15,7 @@ logger = getLogger(__name__)
 print = logger.info
 
 def rtol(a, b):
-    return (torch.abs(a - b) / (1e-5 + torch.abs(b))).mean()
+    return ((a - b).norm() / b.norm()).item()
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 def test_fused_cc2d_correctness():
@@ -42,7 +42,7 @@ def test_fused_cc2d_correctness():
     
     # Backward pass
     out.backward()
-    grad_ours = img2.grad / N**2
+    grad_ours = img2.grad
     
     img2.grad = None
     out_baseline.backward()
@@ -54,7 +54,7 @@ def test_fused_cc2d_correctness():
     
     # Check backward pass results
     logger.info(f"grad_ours: {torch.abs(grad_ours).mean():.4e}, grad_baseline: {torch.abs(grad_baseline).mean():.4e}, grad_baseline2: {torch.abs(grad_baseline2).mean():.4e}")
-    assert torch.allclose(grad_ours, grad_baseline, atol=1e-3) or torch.allclose(grad_ours, grad_baseline2, atol=1e-3), f"Gradients don't match baselines {rtol(grad_ours, grad_baseline)} {rtol(grad_ours, grad_baseline2)}"
+    assert min(rtol(grad_ours, grad_baseline), rtol(grad_ours, grad_baseline2)) < 1e-2, f"Gradients don't match baselines {rtol(grad_ours, grad_baseline)} {rtol(grad_ours, grad_baseline2)}"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
@@ -139,7 +139,7 @@ def test_fused_cc2d_memory_backward():
         t2 = time()
         fwd_time_ours = t1 - t0
         bwd_time_ours = t2 - t1
-        grad_ours = img2.grad / N**2
+        grad_ours = img2.grad
         fused_memory = (torch.cuda.max_memory_allocated() / 1024**2) - input_memory
         
         # Reset memory stats
@@ -178,7 +178,7 @@ def test_fused_cc2d_memory_backward():
         logger.info(f"N={N} | grad_ours - grad_baseline2 mean abs diff: {(grad_ours - grad_baseline2).abs().mean().item():.4e}")
         
         # Verify results match
-        assert torch.allclose(grad_ours, grad_baseline, atol=1e-3) or torch.allclose(grad_ours, grad_baseline2, atol=1e-3), f"Gradients don't match baselines for N={N} {rtol(grad_ours, grad_baseline)} {rtol(grad_ours, grad_baseline2)}"
+        assert min(rtol(grad_ours, grad_baseline), rtol(grad_ours, grad_baseline2)) < 1e-2, f"Gradients don't match baselines for N={N} {rtol(grad_ours, grad_baseline)} {rtol(grad_ours, grad_baseline2)}"
         
         # Print performance metrics
         print(f"\nN: {N}")

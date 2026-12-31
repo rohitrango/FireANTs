@@ -16,7 +16,7 @@ logger = getLogger(__name__)
 print = logger.info
 
 def rtol(a, b):
-    return (torch.abs(a - b) / (1e-5 + torch.abs(b))).mean()
+    return ((a - b).norm() / b.norm()).item()
 
 def test_fused_cc_correctness():
     """Test correctness of fused cross correlation against baseline implementations"""
@@ -40,7 +40,7 @@ def test_fused_cc_correctness():
     
     # Backward pass
     out.backward()
-    grad_ours = img2.grad / N**3
+    grad_ours = img2.grad
     
     img2.grad = None
     out_baseline.backward()
@@ -51,7 +51,7 @@ def test_fused_cc_correctness():
     grad_baseline2 = img2.grad
     
     # Check backward pass results
-    assert torch.allclose(grad_ours, grad_baseline, atol=1e-3) or torch.allclose(grad_ours, grad_baseline2, atol=1e-3), f"Gradients don't match baselines {rtol(grad_ours, grad_baseline)} {rtol(grad_ours, grad_baseline2)}"
+    assert min(rtol(grad_ours, grad_baseline), rtol(grad_ours, grad_baseline2)) < 1e-2, f"Gradients don't match baselines {rtol(grad_ours, grad_baseline)} {rtol(grad_ours, grad_baseline2)}"
 
 
 def test_fused_cc_memory_forward():
@@ -133,7 +133,7 @@ def test_fused_cc_memory_backward():
         t2 = time()
         fwd_time_ours = t1 - t0
         bwd_time_ours = t2 - t1
-        grad_ours = img2.grad / N**3
+        grad_ours = img2.grad
         fused_memory = (torch.cuda.max_memory_allocated() / 1024**2) - input_memory
         
         # Reset memory stats
@@ -169,7 +169,7 @@ def test_fused_cc_memory_backward():
         baseline2_memory = (torch.cuda.max_memory_allocated() / 1024**2) - input_memory
         
         # Verify results match
-        assert torch.allclose(grad_ours, grad_baseline, atol=1e-3) or torch.allclose(grad_ours, grad_baseline2, atol=1e-3), f"Gradients don't match baselines for N={N} {rtol(grad_ours, grad_baseline)} {rtol(grad_ours, grad_baseline2)}"
+        assert min(rtol(grad_ours, grad_baseline), rtol(grad_ours, grad_baseline2)) < 1e-2, f"Gradients don't match baselines for N={N} {rtol(grad_ours, grad_baseline)} {rtol(grad_ours, grad_baseline2)}"
         
         # Print performance metrics
         print(f"\nN: {N}")

@@ -17,19 +17,6 @@ except ImportError as e:  # the loss_type dispatcher catches this and falls back
 _SUPPORTED_KERNEL_SIZES = (3, 5, 7, 9)
 
 
-class _ScaleGrad(torch.autograd.Function):
-    """Identity forward; scales the gradient by a constant on the backward pass."""
-
-    @staticmethod
-    def forward(ctx, x, factor):
-        ctx.factor = factor
-        return x
-
-    @staticmethod
-    def backward(ctx, grad):
-        return grad * ctx.factor, None
-
-
 class LiteLNCCLoss(nn.Module):
     """Rectangular LNCC via the standalone ``fused_lncc`` kernel, matching ``FusedLocalNormalizedCrossCorrelationLoss``.
 
@@ -98,7 +85,5 @@ class LiteLNCCLoss(nn.Module):
             raise NotImplementedError("lite_lncc has a pred-only gradient; symmetric/SyN is unsupported, use loss_type='fusedcc'")
         if target.requires_grad and not pred.requires_grad:
             pred, target = target, pred
-        # Kernel returns 1 - mean(ncc); -1.0 matches fusedcc's -mean(ncc) sign. fusedcc's gradient is
-        # numel/kernel_vol larger than the true mean gradient, so rescale to match it (same lr converges alike).
-        loss = fused_lncc_loss(pred, target, self.kernel_size, self.smooth_dr)
-        return _ScaleGrad.apply(loss, pred.numel() / self.kernel_size ** 3) - 1.0
+        # Kernel returns 1 - mean(ncc) and the gradient of that mean; -1.0 matches fusedcc's -mean(ncc) sign.
+        return fused_lncc_loss(pred, target, self.kernel_size, self.smooth_dr) - 1.0

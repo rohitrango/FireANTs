@@ -49,12 +49,12 @@ The LM optimizer has three controlling hyper-parameters. They are passed via the
 | Type    | `float` or `'auto'` |
 | Must be | > 0 |
 
-λ controls the trade-off between the gradient-descent direction and the Newton direction at each voxel.
+λ controls the trade-off between the gradient-descent direction and the Newton direction at each voxel. It is relative to the largest squared gradient of the image at the start of each scale, so the same value holds for any loss, reduction and image size.
 
 - **Large λ** → behaves like gradient descent (small, safe steps).
 - **Small λ** → behaves like Newton's method (large, aggressive steps).
 
-Setting `lambda_init='auto'` derives the starting value from the norm of the first gradient batch, which is useful when you do not know the gradient scale in advance.
+Setting `lambda_init='auto'` starts from the mean squared gradient of the first iteration, on the same relative scale.
 
 ### `lambda_increase_factor` — damping growth when loss increases
 

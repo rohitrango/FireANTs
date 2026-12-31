@@ -67,10 +67,45 @@ The remaining saving is exactly 19.6875 MiB from field storage plus 9.84375 MiB 
 
 ## Validation
 
-- 319 focused and regression checks passed with the standalone extension.
-- The same 319 checks passed with both the original and new compiled extensions installed.
+- 324 focused and regression checks passed with the standalone extension.
+- The same 324 checks passed with both the original and new compiled extensions installed.
 - The normal two-extension `fused_ops/setup.py build_ext` build completed successfully.
 - Two complete OASIS sweeps covered 228 registrations across FP32/BF16 INT8-gradient storage.
+
+## BF16 gradients and BF16 Adam moments
+
+A further sweep covers both INT8 amax settings over all 19 pairs (38 runs), with
+both retained gradients and Adam `m`/`v` stored as BF16. Every raw record verifies
+both moment dtypes as BF16 and their combined native storage as 78.75 MiB. Update
+arithmetic remains FP32, using temporary promoted moments during the optimizer
+step. The full 200/100/50 schedule was verified for every run.
+
+| Amax | Mean Dice ± SD | Folding after BF16 (%) | Worst optimization peak (MiB) | Mean optimize (s) |
+|---:|---:|---:|---:|---:|
+| 0.25 | 0.7882 ± 0.0380 | 0.00097 | 856.5 | 2.256 |
+| 0.5 | 0.7822 ± 0.0381 | 0.03283 | 856.5 | 2.253 |
+
+At amax=0.25, mean Dice is close to the 0.7885 measured with BF16 gradients and
+FP32 moments. Halving moment storage from 157.50 to 78.75 MiB saves another
+78.75 MiB at the optimization peak (935.22 → 856.47 MiB, about 8.4%). This is a
+separate single-seed sweep, so the small Dice difference is not a significance
+claim. Evaluation is excluded from all peak measurements.
+
+```python
+registration = GreedyRegistration(
+    ...,
+    optimizer="Adam",
+    optimizer_params={"state_dtype": torch.bfloat16},
+    displacement_dtype=torch.int8,
+    displacement_grad_dtype=torch.bfloat16,
+    displacement_amax=0.25,
+    dtype=torch.float32,
+)
+```
+
+The expanded 324-test suite passes with both the standalone and installed fused
+backends, including a rounded-moment numerical reference and moment dtype
+preservation across multiscale reset/resize.
 
 ## Reproduce
 

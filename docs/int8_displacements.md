@@ -9,7 +9,8 @@ path. Affine matrices remain floating point.
 registration = GreedyRegistration(
     scales=[4, 2, 1], iterations=[200, 100, 50],
     fixed_images=fixed, moving_images=moving,
-    optimizer="Adam",                         # also "SGD"
+    optimizer="Adam",                         # state_dtype below is Adam-specific
+    optimizer_params={"state_dtype": torch.bfloat16},  # optional Adam m/v storage
     dtype=torch.float32,
     displacement_dtype=torch.int8,
     displacement_amax=0.25,                    # default: 0.5
@@ -58,8 +59,12 @@ full FP32 output buffer. Broadcast/shared fields first reduce in an FP32 scratch
 buffer and convert once. Composition backward also uses FP32 scatter accumulation
 before storing the requested gradient dtype. Image gradients retain image dtype.
 
-Gradient smoothing, SGD updates and Adam moments use FP32. A BF16 stored gradient
-is promoted when those calculations need it. Floating trainable displacement
+Gradient smoothing and update arithmetic use FP32. Adam moment storage defaults
+to the registration compute dtype (normally FP32); set
+`optimizer_params={"state_dtype": torch.bfloat16}` to store both `m` and `v` in
+BF16 too. Moments are promoted temporarily for the FP32 moment/update calculation,
+then rounded back to their storage dtype; no persistent FP32 moment master is
+kept. A BF16 stored gradient is promoted when those calculations need it. Floating trainable displacement
 parameters follow PyTorch's requirement that their gradients have the same dtype
 as the parameter; the independent gradient option is intended for INT8 ownership.
 
@@ -67,6 +72,8 @@ A native OASIS three-component gradient uses 78.75 MiB in FP32 or 39.375 MiB in
 BF16. This does not imply the same reduction in overall peak memory: the measured
 benchmark peaks occur during the LNCC forward pass, before the retained gradient
 exists. See the [OASIS results and memory breakdown](benchmarks/int8_oasis.md).
+BF16 moment storage halves `m`/`v` from 157.50 to 78.75 MiB at the same resolution
+and reduces the measured INT8 Adam optimization peak from 935.22 to 856.47 MiB.
 
 ## Supported operations and limits
 
@@ -102,6 +109,7 @@ calls keep their installed backend.
 python -m pytest tests/test_int8_sampler.py tests/test_int8_composer.py tests/test_int8_registration.py tests/test_int8_ownership_edges.py tests/test_int8_syn.py tests/test_int8_oasis_metrics.py -q
 python -m scripts.benchmark_int8_oasis --dataset /path/to/OASIS --output /tmp/oasis-int8
 python -m scripts.benchmark_int8_oasis --dataset /path/to/OASIS --displacement-grad-dtype bfloat16 --output /tmp/oasis-int8-bf16-grad
+python -m scripts.benchmark_int8_oasis --dataset /path/to/OASIS --displacement-grad-dtype bfloat16 --adam-state-dtype bfloat16 --config adam-int8-025 adam-int8-050 --output /tmp/oasis-int8-bf16-grad-moments
 python -m scripts.profile_int8_memory --dataset /path/to/OASIS --output /tmp/int8-memory.json
 ```
 

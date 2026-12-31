@@ -171,7 +171,7 @@ def run_configuration(images, arrays, initial, config, pair_index, args):
     loss = FloatLNCC(args.cc_kernel_size)
     options = {"scaledown": True, "compose_n": 1}
     if config["optimizer"] == "Adam":
-        options.update(beta1=0.1, beta2=0.99)
+        options.update(beta1=0.1, beta2=0.99, state_dtype=getattr(torch, args.adam_state_dtype))
     baseline_memory = torch.cuda.memory_allocated()
     registration = GreedyRegistration(
         args.scales, args.iterations, images["fixed"], images["moving"],
@@ -237,6 +237,12 @@ def run_configuration(images, arrays, initial, config, pair_index, args):
             "peak_reserved_bytes": peak_reserved,
             "peak_allocated_increment_bytes": peak_memory - baseline_memory,
             "field_storage_bytes": displacement.numel() * (1 if config["displacement_dtype"] == "int8" else 2),
+            "adam_moment_dtypes": [str(getattr(registration.warp.optimizer, name).dtype)
+                                   for name in ("exp_avg", "exp_avg_sq")]
+                                  if config["optimizer"] == "Adam" else None,
+            "adam_moment_storage_bytes": sum(getattr(registration.warp.optimizer, name).untyped_storage().nbytes()
+                                             for name in ("exp_avg", "exp_avg_sq"))
+                                            if config["optimizer"] == "Adam" else 0,
             "shape": list(arrays["fixed"].shape),
             "scale_results": loss.summaries(),
             **jacobian_metrics(displacement, affine, foreground),
@@ -281,6 +287,7 @@ def metadata_for(args, manifest_path, manifest, pairs):
         "compute_dtype": "float32", "tf32": False,
         "original_fused_ops_enabled": fireants_interpolator.use_ffo,
         "int8_displacement_grad_dtype": args.displacement_grad_dtype,
+        "adam_state_dtype": args.adam_state_dtype,
         "seed": args.seed, "rounding": "stochastic", "scales": args.scales,
         "iterations": args.iterations, "lr": args.lr,
         "smooth_grad_sigma": args.smooth_grad_sigma, "smooth_warp_sigma": args.smooth_warp_sigma,
@@ -362,6 +369,7 @@ def main():
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--image-dtype", choices=("bfloat16", "float32"), default="bfloat16")
     parser.add_argument("--displacement-grad-dtype", choices=("float32", "bfloat16"), default="float32")
+    parser.add_argument("--adam-state-dtype", choices=("float32", "bfloat16"), default="float32")
     parser.add_argument("--config", nargs="+", choices=[config["name"] for config in CONFIGS])
     parser.add_argument("--pair-start", type=int, default=0)
     parser.add_argument("--pair-stop", type=int)

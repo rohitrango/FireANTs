@@ -128,9 +128,13 @@ class WarpAdam:
                  # distributed params
                  rank: int = 0, 
                  dim_to_shard: int = 0,
-                 dtype: torch.dtype = torch.float32):
+                 dtype: torch.dtype = torch.float32,
+                 state_dtype: Optional[torch.dtype] = None):
         # init
         self.dtype = dtype
+        if state_dtype not in (None, torch.float32, torch.bfloat16):
+            raise ValueError('state_dtype must be torch.float32 or torch.bfloat16')
+        self.state_dtype = dtype if state_dtype is None else state_dtype
         if beta1 < 0.0 or beta1 >= 1.0:
             raise ValueError("Invalid beta1 value: {}".format(beta1))
         if beta2 < 0.0 or beta2 >= 1.0:
@@ -160,8 +164,8 @@ class WarpAdam:
         self.adam_update_kernel = adam_update_fused if self.device.type == 'cuda' else adam_update_fused_baseline
         self.offload = offload
         # warp grad params
-        self.exp_avg = torch.zeros(warp.shape, dtype=dtype, device=self.device if not self.offload else 'cpu')
-        self.exp_avg_sq = torch.zeros(warp.shape, dtype=dtype, device=self.device if not self.offload else 'cpu')
+        self.exp_avg = torch.zeros(warp.shape, dtype=self.state_dtype, device=self.device if not self.offload else 'cpu')
+        self.exp_avg_sq = torch.zeros(warp.shape, dtype=self.state_dtype, device=self.device if not self.offload else 'cpu')
         self.permute_imgtov = (0, *range(2, self.n_dims+2), 1)  # [N, HWD, dims] -> [N, HWD, dims] -> [N, dims, HWD]
         self.permute_vtoimg = (0, self.n_dims+1, *range(1, self.n_dims+1))  # [N, dims, HWD] -> [N, HWD, dims]
         # set grid
@@ -281,14 +285,23 @@ class WarpAdam:
             self.exp_avg = self.exp_avg.to(self.device)
             self.exp_avg_sq = self.exp_avg_sq.to(self.device)
 
-        self.exp_avg.mul_(self.beta1).add_(grad, alpha=1-self.beta1)
-        self.exp_avg_sq.mul_(self.beta2).addcmul_(grad, grad.conj(), value=1-self.beta2)
+        # Moment storage is independent of the update's compute dtype. Promote
+        # compact state temporarily so the fused kernel always receives matching
+        # floating types; only the persistent m/v buffers are rounded to BF16.
+        exp_avg = self.exp_avg.to(self.dtype)
+        exp_avg_sq = self.exp_avg_sq.to(self.dtype)
+        exp_avg.mul_(self.beta1).add_(grad, alpha=1-self.beta1)
+        exp_avg_sq.mul_(self.beta2).addcmul_(grad, grad.conj(), value=1-self.beta2)
         # bias correction
         beta_correction1 = 1 - self.beta1 ** self.step_t
         beta_correction2 = 1 - self.beta2 ** self.step_t
 
         # adam_update_fused(grad, self.exp_avg, self.exp_avg_sq, beta_correction1, beta_correction2, self.eps)
-        self.adam_update_kernel(grad, self.exp_avg, self.exp_avg_sq, beta_correction1, beta_correction2, self.eps)
+        self.adam_update_kernel(grad, exp_avg, exp_avg_sq, beta_correction1, beta_correction2, self.eps)
+        if self.state_dtype != self.dtype:
+            self.exp_avg.copy_(exp_avg)
+            self.exp_avg_sq.copy_(exp_avg_sq)
+        del exp_avg, exp_avg_sq
 
         # we offload this to CPU
         if self.offload:

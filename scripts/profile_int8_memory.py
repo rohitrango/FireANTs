@@ -36,7 +36,7 @@ def profile(config, args, images, arrays):
     loss = FloatLNCC(7)
     options = {"scaledown": True, "compose_n": 1}
     if config["optimizer"] == "Adam":
-        options.update(beta1=0.1, beta2=0.99)
+        options.update(beta1=0.1, beta2=0.99, state_dtype=getattr(torch, args.adam_state_dtype))
     registration = GreedyRegistration(
         [4, 2, 1], [200, 100, 50], images["fixed"], images["moving"],
         loss_type="custom", custom_loss=loss, optimizer=config["optimizer"],
@@ -137,6 +137,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument("--adam-state-dtype", choices=("float32", "bfloat16"), default="float32")
     args = parser.parse_args()
     torch.set_num_threads(2)
     sitk.ProcessObject.SetGlobalDefaultNumberOfThreads(2)
@@ -147,6 +148,7 @@ def main():
     images, arrays, _, _ = load_pair(args.dataset, manifest["registration_val"][0], torch.bfloat16, args.device)
     warmup(args.device, torch.bfloat16)
     report = {"pair": manifest["registration_val"][0], "image_dtype": "bfloat16",
+              "adam_state_dtype": args.adam_state_dtype,
               "original_fused_ops_enabled": fireants_interpolator.use_ffo,
               "window": "optimize only; no evaluation", "results": []}
     for config in CONFIGS:

@@ -73,3 +73,6 @@ Segmentation labels remain on CPU until optimization peak memory is recorded.
 
 See [the all-19-pair OASIS results](adam_moment_scale_oasis.md) for
 measured Dice, optimization-only memory, timing, and the accuracy tradeoff.
+
+See also [the window-5 OASIS comparison](adam_moment_scale_window5_oasis.md) for
+all-19-pair results with the smaller CC window.

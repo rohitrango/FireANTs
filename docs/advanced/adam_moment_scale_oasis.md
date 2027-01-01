@@ -70,3 +70,6 @@ python -m pytest tests/test_adam_moment_scale.py tests/test_field_smoothing.py \
 ```
 
 Use the compiled extension from merged PR #124/#125; this feature requires no extension changes. The benchmark validates source/extension/dataset metadata before resuming. [Machine-readable aggregate results](adam_moment_scale_oasis.json) include source hashes, actual moment shapes/storage, per-configuration metrics and paired Dice-delta bootstrap intervals. The bootstrap resamples the 19 pairs as clusters, keeping the four modes together; it does not treat the 76 registrations as independent subjects. No image volumes or segmentation labels are included in the committed report.
+
+See also [the window-5 OASIS comparison](adam_moment_scale_window5_oasis.md) for
+all-19-pair results with the smaller CC window.

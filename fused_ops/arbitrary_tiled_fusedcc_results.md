@@ -1,5 +1,8 @@
 # Default fusedcc and explicit untiled_fusedcc
 
+The CC-only measurements below use the original convolution smoother. See [the three-way OASIS smoothing comparison](gaussian_smoothing_results.md) for current end-to-end results with fused smoothing and separately preserved previous/compact tiled branches.
+
+
 This implementation supersedes PR #123. `loss_type="fusedcc"` selects automatic tiled filtering for any positive odd width; `loss_type="untiled_fusedcc"` explicitly selects the original convolution implementation. Masked variants are `masked_fusedcc` and `masked_untiled_fusedcc`. The Python classes are `FusedLocalNormalizedCrossCorrelationLoss` in `fireants.losses.fusedcc` and `UntiledLocalNormalizedCrossCorrelationLoss` in `fireants.losses.untiled_fusedcc`.
 
 ## Implementation

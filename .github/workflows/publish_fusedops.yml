@@ -11,15 +11,16 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
         include:
           - cuda: "11.8.0"
             cuda_short: "118"
-            torch: "2.1.0"
+            torch: "2.3.0"
             python: "3.10"
           - cuda: "11.8.0"
             cuda_short: "118"
-            torch: "2.1.0"
+            torch: "2.3.0"
             python: "3.11"
           - cuda: "12.1.0"
             cuda_short: "121"
@@ -42,69 +43,84 @@ jobs:
       image: nvidia/cuda:${{ matrix.cuda }}-devel-ubuntu22.04
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Install system deps
+      - name: Restore validated wheel
+        id: wheel-cache
+        uses: actions/cache@v4
+        with:
+          path: fused_ops/dist
+          key: fusedops-ubuntu2204-cu${{ matrix.cuda_short }}-torch${{ matrix.torch }}-py${{ matrix.python }}-${{ hashFiles('fused_ops/src/**', 'fused_ops/include/**', 'fused_ops/setup.py', 'fused_ops/pyproject.toml', '.github/workflows/publish_fusedops.yml') }}
+
+      - name: Install system dependencies
+        if: steps.wheel-cache.outputs.cache-hit != 'true'
         run: |
           apt-get update -q
+          apt-get install -y --no-install-recommends software-properties-common curl git
+          add-apt-repository -y ppa:deadsnakes/ppa
+          apt-get update -q
           apt-get install -y --no-install-recommends \
-            python${{ matrix.python }} \
-            python${{ matrix.python }}-dev \
-            python${{ matrix.python }}-distutils \
-            python3-pip \
-            curl \
-            git
-          update-alternatives --install /usr/bin/python python \
-            /usr/bin/python${{ matrix.python }} 1
-          update-alternatives --install /usr/bin/python3 python3 \
-            /usr/bin/python${{ matrix.python }} 1
-          curl -sS https://bootstrap.pypa.io/get-pip.py | python
+            python${{ matrix.python }} python${{ matrix.python }}-dev \
+            python${{ matrix.python }}-distutils
+          curl -sS https://bootstrap.pypa.io/get-pip.py | python${{ matrix.python }}
 
-      - name: Install PyTorch
+      - name: Install PyTorch and build tools
+        if: steps.wheel-cache.outputs.cache-hit != 'true'
         run: |
-          pip install --no-cache-dir \
+          python${{ matrix.python }} -m pip install --no-cache-dir \
             torch==${{ matrix.torch }} \
             --index-url https://download.pytorch.org/whl/cu${{ matrix.cuda_short }}
+          python${{ matrix.python }} -m pip install --no-cache-dir wheel setuptools ninja twine
 
-      - name: Install build tools
-        run: pip install --no-cache-dir wheel setuptools ninja
-
-      - name: Build wheel
+      - name: Build and check wheel
+        if: steps.wheel-cache.outputs.cache-hit != 'true'
         working-directory: fused_ops
         env:
           CUDA_VERSION: ${{ matrix.cuda_short }}
+          FIREANTS_TORCH_VERSION: ${{ matrix.torch }}
           TORCH_CUDA_ARCH_LIST: "7.0;7.5;8.0;8.6;8.9;9.0"
           FORCE_CUDA: "1"
-        run: python setup.py bdist_wheel
+          MAX_JOBS: "2"
+        run: |
+          python${{ matrix.python }} setup.py bdist_wheel
+          # Built on Ubuntu 22.04 / glibc 2.35; do not claim an older ABI.
+          for wheel in dist/*linux_x86_64.whl; do
+            python${{ matrix.python }} -m wheel tags \
+              --platform-tag manylinux_2_35_x86_64 --remove "$wheel"
+          done
+          python${{ matrix.python }} -m twine check dist/*.whl
+          python${{ matrix.python }} -m pip install --no-deps dist/*.whl
+          python${{ matrix.python }} -c "import torch; import fireants_fused_ops as f; assert f.cc_tiled_state_version == 2; assert hasattr(f, 'smooth_field')"
 
-      - name: Upload wheel as artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: wheels-cu${{ matrix.cuda_short }}-py${{ matrix.python }}
           path: fused_ops/dist/*.whl
+          if-no-files-found: error
 
   publish:
     needs: build
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write
 
     steps:
-      - name: Download all wheels
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           path: all_wheels/
           merge-multiple: true
 
-      - name: List wheels
-        run: find all_wheels/ -name "*.whl" | sort
-
       - name: Publish to PyPI
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
         run: |
-          pip install twine
-          # twine will route each wheel to the correct PyPI project based on
-          # the package name baked into the wheel by setup.py (fireants-fused-ops-cu118 etc.)
-          # All projects must be pre-created on pypi.org under your account.
-          twine upload all_wheels/*.whl \
-            --username __token__ \
-            --password ${{ secrets.PYPI_API_TOKEN }}
+          python -m pip install twine
+          python -m twine check all_wheels/*.whl
+          python -m twine upload --skip-existing all_wheels/*.whl
+
+      - name: Attach wheels to GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" all_wheels/*.whl --repo "$GITHUB_REPOSITORY" --clobber

@@ -17,12 +17,21 @@ from setuptools import setup, Extension
 from torch.utils import cpp_extension
 import torch
 import os
+import re
+from pathlib import Path
 
-include_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'include')
+source_dir = Path(__file__).resolve().parent
+include_dir = str(source_dir / 'include')
+version = re.search(r'^version\s*=\s*"([^"\n]+)"', (source_dir / 'pyproject.toml').read_text(), re.M).group(1)
+cuda_version = os.environ.get('CUDA_VERSION')
+distribution_name = f'fireants-fused-ops-cu{cuda_version}' if cuda_version else 'fireants_fused_ops'
+build_torch = os.environ.get('FIREANTS_TORCH_VERSION')
 
 setup(
-    name='fireants_fused_ops',
-    version='1.3.0',
+    name=distribution_name,
+    version=version,
+    python_requires='>=3.8',
+    url='https://github.com/rohitrango/FireANTs',
     description='Fused CUDA operations for FireANTs',
     author='Rohit Jena',
     ext_modules=[
@@ -53,5 +62,5 @@ setup(
         )
     ],
     cmdclass={'build_ext': cpp_extension.BuildExtension},
-    install_requires=['torch>=2.3.0'],
+    install_requires=[f'torch=={build_torch}' if build_torch else 'torch>=2.3.0'],
 )

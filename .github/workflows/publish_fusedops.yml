@@ -9,6 +9,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       max-parallel: 3
@@ -54,23 +55,32 @@ jobs:
 
       - name: Install system dependencies
         if: steps.wheel-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 5
         run: |
           apt-get update -q
-          apt-get install -y --no-install-recommends software-properties-common curl git
-          add-apt-repository -y ppa:deadsnakes/ppa
-          apt-get update -q
-          apt-get install -y --no-install-recommends \
-            python${{ matrix.python }} python${{ matrix.python }}-dev \
-            python${{ matrix.python }}-distutils
-          curl -sS https://bootstrap.pypa.io/get-pip.py | python${{ matrix.python }}
+          apt-get install -y --no-install-recommends ca-certificates curl git
+
+      - uses: astral-sh/setup-uv@v6
+        if: steps.wheel-cache.outputs.cache-hit != 'true'
+        with:
+          version: "0.9.18"
+          enable-cache: false
+
+      - name: Set up isolated Python
+        if: steps.wheel-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 5
+        run: |
+          uv python install ${{ matrix.python }}
+          uv venv --python ${{ matrix.python }} --seed /opt/fireants-build
+          echo "/opt/fireants-build/bin" >> "$GITHUB_PATH"
 
       - name: Install PyTorch and build tools
         if: steps.wheel-cache.outputs.cache-hit != 'true'
         run: |
-          python${{ matrix.python }} -m pip install --no-cache-dir \
+          python -m pip install --no-cache-dir \
             torch==${{ matrix.torch }} \
             --index-url https://download.pytorch.org/whl/cu${{ matrix.cuda_short }}
-          python${{ matrix.python }} -m pip install --no-cache-dir wheel setuptools ninja twine
+          python -m pip install --no-cache-dir wheel setuptools ninja twine
 
       - name: Build and check wheel
         if: steps.wheel-cache.outputs.cache-hit != 'true'
@@ -82,15 +92,15 @@ jobs:
           FORCE_CUDA: "1"
           MAX_JOBS: "2"
         run: |
-          python${{ matrix.python }} setup.py bdist_wheel
+          python setup.py bdist_wheel
           # Built on Ubuntu 22.04 / glibc 2.35; do not claim an older ABI.
           for wheel in dist/*linux_x86_64.whl; do
-            python${{ matrix.python }} -m wheel tags \
+            python -m wheel tags \
               --platform-tag manylinux_2_35_x86_64 --remove "$wheel"
           done
-          python${{ matrix.python }} -m twine check dist/*.whl
-          python${{ matrix.python }} -m pip install --no-deps dist/*.whl
-          python${{ matrix.python }} -c "import torch; import fireants_fused_ops as f; assert f.cc_tiled_state_version == 2; assert hasattr(f, 'smooth_field')"
+          python -m twine check dist/*.whl
+          python -m pip install --no-deps dist/*.whl
+          python -c "import torch; import fireants_fused_ops as f; assert f.cc_tiled_state_version == 2; assert hasattr(f, 'smooth_field')"
 
       - uses: actions/upload-artifact@v4
         with:

@@ -23,24 +23,24 @@ from fireants.losses.untiled_fusedcc import (
 
 
 class FusedNCCTiled(torch.autograd.Function):
-    """Tiled filtering with compact backward factors instead of saved moment volumes."""
+    """Tiled filtering with the existing fusedcc forward/backward formulas."""
 
     @staticmethod
     def forward(ctx, pred, target, weights, nr, dr, reduction, ants_gradient):
         reduction = reduction_table[reduction.lower()]
-        out, state = ffo.cc_tiled_forward(
+        out, stats = ffo.cc_tiled_forward(
             pred, target, weights, reduction, nr, dr,
             pred.requires_grad and target.requires_grad, ants_gradient)
-        ctx.save_for_backward(state, pred, target, weights)
+        ctx.save_for_backward(stats, pred, target, weights)
         ctx.reduction, ctx.dr, ctx.ants_gradient = reduction, dr, ants_gradient
         return out
 
     @staticmethod
     def backward(ctx, grad_output):
-        state, pred, target, weights = ctx.saved_tensors
+        stats, pred, target, weights = ctx.saved_tensors
         need_pred, need_target = ctx.needs_input_grad[:2]
         grad_pred, grad_target = ffo.cc_tiled_backward(
-            state, pred, target, weights, grad_output.contiguous(),
+            stats, pred, target, weights, grad_output.contiguous(),
             ctx.reduction, ctx.dr, ctx.ants_gradient, need_pred, need_target)
         return (grad_pred if need_pred else None, grad_target if need_target else None,
                 None, None, None, None, None)

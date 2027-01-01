@@ -130,9 +130,9 @@ If you use the fused CUDA kernels in your research, please cite the paper
 `FusedLocalNormalizedCrossCorrelationLoss` automatically uses tiled CUDA filtering
 for **any positive odd window size**, including rectangular and Gaussian windows.
 The existing single-block implementation remains the fast path for sizes 3/5/7/9
-when device resources permit. Other windows stream separable filtering inside a
-fused tile kernel, using bounded strip workspace rather than full-volume
-intermediates. Window size and Gaussian sigma retain their existing meanings.
+when device resources permit. Other windows use separable axis tiles with 32-tap
+chunks: shared memory stays bounded at about **24.4 KiB per block**, independent
+of window width. Window size and Gaussian sigma retain their existing meanings.
 
 ```python
 from fireants.losses.fusedcc import FusedLocalNormalizedCrossCorrelationLoss
@@ -177,16 +177,12 @@ including width one, without changing sigma with window size. FP32 loss inputs
 remain recommended in low-variance images; reduced-precision inputs retain the
 existing fusedcc numerical limitations.
 
-The five local moments are consumed inside the forward kernel. Autograd saves
-three FP32 backward fields for one differentiated image, or five for both images,
-instead of saving the five moment volumes. FP32 inputs cache reduction-scaled
-adjoints; BF16/FP16 inputs cache factors so upstream scaling retains its original
-rounding. General-window filtering uses bounded strip workspace (normally at most
-16 MiB; a single strip can exceed this for exceptionally wide windows), reused
-across tiles. Backward reads the cached fields without modifying them, including
-with `retain_graph=True`; ANTs backward is pointwise. This compact-state design
-reduces FP32 loss memory but does not guarantee smaller saved state for BF16/FP16.
-Total optimization timing, measured separately from evaluation, is reported below.
+The general forward uses one temporary five-statistic buffer in addition to the
+five saved statistics, without convolution workspaces. Filtered backward builds
+coefficients during the first axis pass, retaining only three planes when one
+input needs gradients. In 3D it reuses dead saved statistics after that pass for
+a nonretained backward. `retain_graph=True` preserves statistics using a separate
+temporary buffer, so repeating backward remains valid. ANTs backward is pointwise.
 
 ```sh
 python -m pytest tests/test_arbitrary_tiled_fusedcc.py -q

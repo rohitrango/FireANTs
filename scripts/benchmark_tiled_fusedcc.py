@@ -103,7 +103,6 @@ def main():
         t = .7*p + .3*torch.randn_like(p)
     report = dict(gpu=torch.cuda.get_device_name(), torch=torch.__version__, shape=list(p.shape),
                   dtype='float32', both_gradients=args.both_gradients,
-                  state_version=getattr(ffo, 'cc_tiled_state_version', 1),
                   warmup=args.warmup, repeats=args.repeats, results=[])
     for kind in ('rectangular', 'gaussian'):
         for ants in (False, True):

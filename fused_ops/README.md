@@ -130,9 +130,9 @@ If you use the fused CUDA kernels in your research, please cite the paper
 `FusedLocalNormalizedCrossCorrelationLoss` automatically uses tiled CUDA filtering
 for **any positive odd window size**, including rectangular and Gaussian windows.
 The existing single-block implementation remains the fast path for sizes 3/5/7/9
-when device resources permit. Other windows use separable axis tiles with 32-tap
-chunks: shared memory stays bounded at about **24.4 KiB per block**, independent
-of window width. Window size and Gaussian sigma retain their existing meanings.
+when device resources permit. Other windows stream separable filtering inside a
+fused tile kernel, using bounded strip workspace rather than full-volume
+intermediates. Window size and Gaussian sigma retain their existing meanings.
 
 ```python
 from fireants.losses.fusedcc import FusedLocalNormalizedCrossCorrelationLoss
@@ -177,12 +177,16 @@ including width one, without changing sigma with window size. FP32 loss inputs
 remain recommended in low-variance images; reduced-precision inputs retain the
 existing fusedcc numerical limitations.
 
-The general forward uses one temporary five-statistic buffer in addition to the
-five saved statistics, without convolution workspaces. Filtered backward builds
-coefficients during the first axis pass, retaining only three planes when one
-input needs gradients. In 3D it reuses dead saved statistics after that pass for
-a nonretained backward. `retain_graph=True` preserves statistics using a separate
-temporary buffer, so repeating backward remains valid. ANTs backward is pointwise.
+The five local moments are consumed inside the forward kernel. Autograd saves
+three FP32 backward fields for one differentiated image, or five for both images,
+instead of saving the five moment volumes. FP32 inputs cache reduction-scaled
+adjoints; BF16/FP16 inputs cache factors so upstream scaling retains its original
+rounding. General-window filtering uses bounded strip workspace (normally at most
+16 MiB; a single strip can exceed this for exceptionally wide windows), reused
+across tiles. Backward reads the cached fields without modifying them, including
+with `retain_graph=True`; ANTs backward is pointwise. This compact-state design
+reduces FP32 loss memory but does not guarantee smaller saved state for BF16/FP16.
+Total optimization timing, measured separately from evaluation, is reported below.
 
 ```sh
 python -m pytest tests/test_arbitrary_tiled_fusedcc.py -q
@@ -200,32 +204,3 @@ optimization, and captures peak allocation before evaluation.
 This implementation supersedes PR #123. Current default/untiled comparisons and
 test status are in the [validation report](arbitrary_tiled_fusedcc_results.md).
 The earlier [small-window results](tiled_fusedcc_results.md) are retained as history.
-
-### Fused Gaussian field smoothing
-
-Warp and gradient smoothing automatically use a fused CUDA tile kernel for
-supported channels-last vector fields. Both Greedy and SyN forward smoothing
-use the same helper, as do gradient hooks and single-device SGD/Adam updates.
-The optimizer writes the smoothed composed update directly into the existing
-warp storage; input and output storage must be distinct. Distributed optimizer
-smoothing retains its existing halo-aware convolution path.
-
-The helper supports 2D/3D, FP32/BF16/FP16, strided inputs and dense strided output,
-and per-axis odd kernels through width 63 when shared-memory/device limits permit.
-Other configurations and older extensions keep the convolution fallback. It
-preserves zero padding, axis order and intermediate dtype rounding. Autograd
-saves only the kernel vectors; backward applies reversed taps in reverse axis
-order, and higher derivatives are supported. No full-volume filtering scratch or
-layout-copy buffers are allocated by the CUDA kernel.
-
-```python
-from fireants.utils.field_smoothing import smooth_field
-
-smoothed = smooth_field(field, kernels)  # [B, H, W, (D), C], supports autograd
-# In no-grad updates, out may reuse an existing distinct dense field buffer.
-smooth_field(composed_update, kernels, out=warp)
-```
-
-See [the OASIS smoothing comparison](gaussian_smoothing_results.md) for baseline
-and fused-smoothing optimization timing, peak allocation, and Dice across untiled,
-previous tiled, and compact tiled CC. All optimization measurements exclude evaluation.

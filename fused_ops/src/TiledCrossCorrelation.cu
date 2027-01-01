@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Rohit Jena. All rights reserved.
 // Distributed under the FireANTs License version 1.0; see LICENSE.
 #include <array>
-#include <torch/csrc/autograd/graph_task.h>
+#include <type_traits>
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -33,6 +33,47 @@ __device__ inline float ncc_value(const float* sums,float volume,float nr,float 
     return value;
 }
 
+// Five moments remain local. FP32 saves reduction-scaled adjoints, matching
+// the original default scalar backward. Low-precision images use factorized
+// FP32 state so arbitrary upstream scaling is still rounded in backward.
+template<typename T>
+__device__ inline void save_factors(const float* sums,float* state,int64_t idx,int64_t total,
+                                   float volume,float dr,int reduction,int planes,bool single_target) {
+    const float pi=sums[0], ti=sums[1];
+    const float a=volume*(sums[4]-pi*ti);
+    const float b=volume*(sums[2]-pi*pi), c=volume*(sums[3]-ti*ti);
+    const bool target=single_target && planes==3;
+    const float variance=(target ? c : b)+dr;
+    const float mean=target ? ti : pi, other=target ? pi : ti;
+    if constexpr (std::is_same<T,float>::value) {
+        const float scale=reduction==0 ? volume/static_cast<float>(total) : volume;
+        const float g=2.f*scale*a/(b*c+dr);
+        state[idx]=g;
+        state[total+idx]=g*a/variance;
+        state[2*total+idx]=g*(a/variance*mean-other);
+        if (planes==5) {
+            state[3*total+idx]=g*a/(c+dr);
+            state[4*total+idx]=g*(a/(c+dr)*ti-pi);
+        }
+    } else {
+        state[idx]=2.f*a/(b*c+dr);
+        const float ratio=a/variance;
+        state[total+idx]=ratio;
+        state[2*total+idx]=ratio*mean-other;
+        if (planes==5) {
+            const float rt=a/(c+dr);
+            state[3*total+idx]=rt;
+            state[4*total+idx]=rt*ti-pi;
+        }
+    }
+}
+
+template<typename T>
+__device__ inline float upstream(float value,float factor) {
+    if constexpr (std::is_same<T,float>::value) return value;
+    else return rounded<T>(value*factor);
+}
+
 // Keep launch dimensions and reduction-buffer sizing on the same tile geometry.
 std::array<int64_t,3> tile_grid(const torch::Tensor& input) {
     return {input.size(0)*input.size(1)*((input.size(-1)+TX-1)/TX),
@@ -40,13 +81,11 @@ std::array<int64_t,3> tile_grid(const torch::Tensor& input) {
             input.dim()==5 ? (input.size(-3)+TZ-1)/TZ : 1};
 }
 
-// Preserve the existing five-statistic representation and regularization. The
-// large unfiltered moment volumes and cuDNN convolution workspaces disappear;
-// backward builds/filter its coefficients entirely inside a shared-memory tile.
+// Small windows fuse all five local moments and persist compact backward factors.
 template<int Dim, int K, typename T>
 __global__ void tiled_forward(const T* p, const T* t, const float* weights,
-                             T* stats, T* output, int64_t D, int64_t H, int64_t W,
-                             int64_t total, int reduction, float nr, float dr) {
+                             float* stats, T* output, int64_t D, int64_t H, int64_t W,
+                             int64_t total, int reduction, float nr, float dr,int cache_planes,bool single_target) {
     constexpr int R = K/2, Z = Dim == 3 ? TZ : 1;
     constexpr int SX = TX + 2*R, SY = TY + 2*R, SZ = Dim == 3 ? Z + 2*R : 1;
     constexpr int RAW = SZ*SY*SX;
@@ -119,9 +158,9 @@ __global__ void tiled_forward(const T* p, const T* t, const float* weights,
         #pragma unroll
         for (int q=0; q<5; ++q) {
             sums[q]=rounded<T>(sums[q]);
-            stats[q*total+idx]=static_cast<T>(sums[q]);
         }
         constexpr float volume=Dim==3 ? K*K*K : K*K;
+        save_factors<T>(sums,stats,idx,total,volume,dr,reduction,cache_planes,single_target);
         value=ncc_value(sums,volume,nr,dr);
         if (reduction==2) output[idx]=static_cast<T>(value);
     }
@@ -143,49 +182,51 @@ __global__ void tiled_forward(const T* p, const T* t, const float* weights,
 }
 
 template<typename T>
-__device__ inline void coefficients(const T* stats, int64_t idx, int64_t total,
-                                   float go, float volume, float dr,
-                                   bool need_p, bool need_t, float* c) {
-    const float pi=static_cast<float>(stats[idx]);
-    const float ti=static_cast<float>(stats[total+idx]);
-    const float a=volume*(static_cast<float>(stats[4*total+idx])-pi*ti);
-    float b=volume*(static_cast<float>(stats[2*total+idx])-pi*pi);
-    float d=volume*(static_cast<float>(stats[3*total+idx])-ti*ti);
-    // Deliberately use the existing fusedcc backward formula, including its
-    // regularizer placement and ANTs approximation semantics.
-    const float g=2.f*go*a/(b*d+dr);
-    b+=dr; d+=dr;
+__device__ inline void coefficients(const float* state,int64_t idx,int64_t total,float go,
+                                   int planes,bool need_p,bool need_t,float* c) {
+    const float g=go*state[idx];
     c[0]=rounded<T>(g);
-    if (need_p) {
-        c[1]=rounded<T>(g*a/b);
-        c[2]=rounded<T>(g*(a/b*pi-ti));
-        if (need_t) {
-            c[3]=rounded<T>(g*a/d);
-            c[4]=rounded<T>(g*(a/d*ti-pi));
+    if constexpr (std::is_same<T,float>::value) {
+        if (need_p) {
+            c[1]=go*state[total+idx]; c[2]=go*state[2*total+idx];
+            if (need_t) { c[3]=go*state[3*total+idx]; c[4]=go*state[4*total+idx]; }
+        } else {
+            const int q=planes==5 ? 3 : 1;
+            c[1]=go*state[q*total+idx]; c[2]=go*state[(q+1)*total+idx];
         }
     } else {
-        c[1]=rounded<T>(g*a/d);
-        c[2]=rounded<T>(g*(a/d*ti-pi));
+        if (need_p) {
+            c[1]=rounded<T>(g*state[total+idx]);
+            c[2]=rounded<T>(g*state[2*total+idx]);
+            if (need_t) {
+                c[3]=rounded<T>(g*state[3*total+idx]);
+                c[4]=rounded<T>(g*state[4*total+idx]);
+            }
+        } else {
+            const int q=planes==5 ? 3 : 1;
+            c[1]=rounded<T>(g*state[q*total+idx]);
+            c[2]=rounded<T>(g*state[(q+1)*total+idx]);
+        }
     }
 }
 
 template<typename T>
-__device__ inline void write_gradients(const float* c,const T* p,const T* t,T* gp,T* gt,
+__device__ __forceinline__ void write_gradients(const float* c,const T* p,const T* t,T* gp,T* gt,
                                        int64_t idx,bool need_p,bool need_t) {
     const float pv=static_cast<float>(p[idx]), tv=static_cast<float>(t[idx]);
     if (need_p) gp[idx]=static_cast<T>(c[0]*tv-c[1]*pv+c[2]);
     if (need_t) {
-        const int q=need_p ? 3 : 1;
-        gt[idx]=static_cast<T>(c[0]*pv-c[q]*tv+c[q+1]);
+        if (need_p) gt[idx]=static_cast<T>(c[0]*pv-c[3]*tv+c[4]);
+        else gt[idx]=static_cast<T>(c[0]*pv-c[1]*tv+c[2]);
     }
 }
 
 template<int Dim, int K, typename T>
-__global__ void tiled_backward(const T* stats, const T* p, const T* t,
+__global__ void tiled_backward(const float* stats, const T* p, const T* t,
                               const float* weights, const T* grad_out,
                               T* grad_p, T* grad_t, int64_t D, int64_t H, int64_t W,
                               int64_t total, int reduction, float dr, bool ants,
-                              bool need_p, bool need_t) {
+                              bool need_p, bool need_t,int cache_planes) {
     constexpr int R=K/2, Z=Dim==3 ? TZ : 1;
     constexpr int SX=TX+2*R, SY=TY+2*R, SZ=Dim==3 ? Z+2*R : 1;
     constexpr int RAW=SZ*SY*SX;
@@ -208,8 +249,8 @@ __global__ void tiled_backward(const T* stats, const T* p, const T* t,
             float c[5] = {};
             if (x>=0 && x<W && y>=0 && y<H && z>=0 && z<D) {
                 const int64_t idx=(bc*D+z)*H*W+y*W+x;
-                const float go=rounded<T>(static_cast<float>(grad_out[reduction==2 ? idx : 0])*factor);
-                coefficients(stats,idx,total,go,volume,dr,need_p,need_t,c);
+                const float go=upstream<T>(static_cast<float>(grad_out[reduction==2 ? idx : 0]),factor);
+                coefficients<T>(stats,idx,total,go,cache_planes,need_p,need_t,c);
             }
             for (int q=0; q<planes; ++q) raw[q*RAW+j]=c[q];
         }
@@ -242,8 +283,8 @@ __global__ void tiled_backward(const T* stats, const T* p, const T* t,
     if (x0+x>=W || y0+y>=H || z0+z>=D) return;
     const int64_t idx=(bc*D+z0+z)*H*W+(y0+y)*W+x0+x;
     if (ants) {
-        const float go=rounded<T>(static_cast<float>(grad_out[reduction==2 ? idx : 0])*factor);
-        coefficients(stats,idx,total,go,volume,dr,need_p,need_t,out);
+        const float go=upstream<T>(static_cast<float>(grad_out[reduction==2 ? idx : 0]),factor);
+        coefficients<T>(stats,idx,total,go,cache_planes,need_p,need_t,out);
     } else {
         for (int q=0; q<planes; ++q) {
             float sum=0.f;
@@ -278,126 +319,187 @@ void check_inputs(const torch::Tensor& p, const torch::Tensor& t, const torch::T
                 "tiled cc weights must be a contiguous CUDA FP32 vector");
 }
 
-// Runtime-window separable tiling. Tap chunks keep shared memory independent of
-// K; the slow-axis pass also creates moments/coefficients, and the last pass
-// combines the loss/gradients without a separate full-volume kernel.
-constexpr int AXIS_COLUMNS=32, AXIS_ROWS=8, AXIS_THREADS=AXIS_COLUMNS*AXIS_ROWS, TAP_CHUNK=32;
-constexpr size_t AXIS_SHARED=sizeof(float)*5*(AXIS_ROWS+TAP_CHUNK-1)*AXIS_COLUMNS;
+// All axes are fused inside a persistent tile. The only full-volume output is
+// compact backward state; strip scratch is bounded independently of the image.
+constexpr int STREAM_X=64, STREAM_CHUNK_X=128, STREAM_CHUNK_Y=8, STREAM_THREADS=256;
+constexpr int64_t STREAM_BUDGET=16*1024*1024;
 
-int64_t axis_blocks(const torch::Tensor& p, int axis) {
-    const int64_t w=p.size(-1);
-    if (axis==0) return p.numel()/w*((w+AXIS_THREADS-1)/AXIS_THREADS);
-    const int64_t a=p.size(-1-axis);
-    return p.numel()/(w*a)*((w+AXIS_COLUMNS-1)/AXIS_COLUMNS)*((a+AXIS_ROWS-1)/AXIS_ROWS);
+int stream_rows(int64_t k,bool backward=false) {
+    return backward ? (k>=15 ? 32 : 16) : (k>31 ? 32 : 16);
+}
+int64_t stream_tiles(const torch::Tensor& p,int rows) {
+    return p.size(0)*p.size(1)*(p.dim()==5 ? p.size(-3) : 1)*
+        ((p.size(-2)+rows-1)/rows)*((p.size(-1)+STREAM_X-1)/STREAM_X);
 }
 
-template<typename T> struct AxisArgs {
-    const T *p, *t, *source=nullptr, *go=nullptr;
-    T *dest=nullptr, *loss=nullptr, *gp=nullptr, *gt=nullptr;
+template<typename T> struct StreamArgs {
+    const T *p, *t, *go=nullptr;
+    const float* state=nullptr;
+    float *saved=nullptr, *scratch=nullptr;
+    T *loss=nullptr, *gp=nullptr, *gt=nullptr;
     const float* weights;
-    int64_t d, h, w, total, k;
-    float volume, nr, dr;
+    unsigned long long* queue=nullptr;
+    int64_t d,h,w,total,k,tiles=0,stride=0;
+    int columns=0,rows=0,chunk_rows=0,cache_planes=3;
+    float volume,nr,dr;
     int reduction;
-    bool need_p=false, need_t=false;
+    bool need_p=false,need_t=false,single_target=false;
 };
 
-template<int Axis, bool Backward, bool First, bool Final, typename T>
-__global__ void tiled_axis(AxisArgs<T> args) {
-    constexpr int columns=Axis==0 ? 1 : AXIS_COLUMNS;
-    constexpr int rows=Axis==0 ? AXIS_THREADS : AXIS_ROWS;
+template<int Dim,int Rows,bool Backward,typename T>
+__global__ void streamed_tile(StreamArgs<T> args) {
+    constexpr int OWNED=Rows*STREAM_X/STREAM_THREADS;
     const int tid=threadIdx.x;
     const int planes=Backward && !(args.need_p && args.need_t) ? 3 : 5;
-    const int64_t length=Axis==0 ? args.w : Axis==1 ? args.h : args.d;
-    const int64_t tiles_a=(length+rows-1)/rows;
-    const int64_t tiles_x=Axis==0 ? 1 : (args.w+columns-1)/columns;
-    const int64_t block=blockIdx.x;
-    const int64_t a0=(block/tiles_x%tiles_a)*rows;
-    const int64_t x0=(block%tiles_x)*columns;
-    const int64_t line=block/(tiles_x*tiles_a);
-    const int64_t stride=Axis==0 ? 1 : Axis==1 ? args.w : args.h*args.w;
-    const int64_t origin=Axis==0 ? line*args.w : Axis==1 ? line*args.h*args.w :
-        (line/args.h*args.d*args.h+line%args.h)*args.w;
+    const int columns=args.columns, zstride=args.chunk_rows*columns, ystride=args.rows*columns;
+    float* zbuffer=args.scratch+static_cast<int64_t>(blockIdx.x)*args.stride;
+    float* ybuffer=zbuffer+planes*zstride;
+    const int64_t tiles_x=(args.w+STREAM_X-1)/STREAM_X, tiles_y=(args.h+Rows-1)/Rows;
+    const int64_t radius=args.k/2, hw=args.h*args.w;
     const float factor=args.reduction==0 ? args.volume/static_cast<float>(args.total) : args.volume;
-    extern __shared__ float memory[];
-    float sums[5] = {};
-    for (int64_t base=0; base<args.k; base+=TAP_CHUNK) {
-        const int count=static_cast<int>((args.k-base<TAP_CHUNK ? args.k-base : TAP_CHUNK));
-        const int positions=(rows+count-1)*columns;
-        for (int pos=tid; pos<positions; pos+=AXIS_THREADS) {
-            const int64_t a=a0+pos/columns+base-args.k/2, x=x0+pos%columns;
-            const bool valid=a>=0 && a<length && x<args.w;
-            const int64_t idx=origin+a*stride+x;
-            if constexpr (First && !Backward) {
-                memory[pos]=valid ? static_cast<float>(args.p[idx]) : 0.f;
-                memory[positions+pos]=valid ? static_cast<float>(args.t[idx]) : 0.f;
-            } else if constexpr (First && Backward) {
-                float c[5] = {};
-                if (valid) {
-                    const float go=rounded<T>(static_cast<float>(args.go[args.reduction==2 ? idx : 0])*factor);
-                    coefficients(args.source,idx,args.total,go,args.volume,args.dr,args.need_p,args.need_t,c);
+    __shared__ unsigned long long tile;
+    __shared__ float reduction[STREAM_THREADS];
+    while (true) {
+        if (tid==0) tile=atomicAdd(args.queue,1ULL);
+        __syncthreads();
+        if (tile>=static_cast<unsigned long long>(args.tiles)) break;
+        const int64_t x0=(tile%tiles_x)*STREAM_X, y0=(tile/tiles_x%tiles_y)*Rows;
+        const int64_t bz=tile/(tiles_x*tiles_y), z0=bz%args.d, bc=bz/args.d;
+        const int active_rows=static_cast<int>(min(int64_t(Rows),args.h-y0));
+        const int active_cols=static_cast<int>(min(int64_t(STREAM_X),args.w-x0));
+        const int64_t xbegin=max(int64_t(0),x0-radius), xend=min(args.w,x0+active_cols+radius);
+        const int64_t ybegin=max(int64_t(0),y0-radius), yend=min(args.h,y0+active_rows+radius);
+        const int64_t zbegin=max(int64_t(0),z0-radius), zend=min(args.d,z0+radius+1);
+        float accum[OWNED][5] = {};
+        for (int64_t xb=xbegin; xb<xend; xb+=columns) {
+            const int nx=static_cast<int>(min(int64_t(columns),xend-xb));
+            for (int pos=tid; pos<active_rows*nx; pos+=STREAM_THREADS) {
+                const int at=pos/nx*columns+pos%nx;
+                #pragma unroll
+                for (int q=0; q<5; ++q) if (q<planes) ybuffer[q*ystride+at]=0.f;
+            }
+            __syncthreads();
+            for (int64_t yb=ybegin; yb<yend; yb+=args.chunk_rows) {
+                const int ny=static_cast<int>(min(int64_t(args.chunk_rows),yend-yb));
+                for (int pos=tid; pos<ny*nx; pos+=STREAM_THREADS) {
+                    const int ly=pos/nx, lx=pos%nx;
+                    const int64_t xy=(yb+ly)*args.w+xb+lx;
+                    float sums[5] = {};
+                    if constexpr (Dim==3) {
+                        for (int64_t z=zbegin; z<zend; ++z) {
+                            const int64_t idx=(bc*args.d+z)*hw+xy;
+                            const float weight=args.weights[z-z0+radius];
+                            if constexpr (Backward) {
+                                float c[5] = {};
+                                const float go=upstream<T>(static_cast<float>(args.go[args.reduction==2 ? idx : 0]),factor);
+                                coefficients<T>(args.state,idx,args.total,go,args.cache_planes,args.need_p,args.need_t,c);
+                                #pragma unroll
+                                for (int q=0; q<5; ++q) if (q<planes) sums[q]+=weight*c[q];
+                            } else {
+                                add_moments<T>(sums,static_cast<float>(args.p[idx]),static_cast<float>(args.t[idx]),weight);
+                            }
+                        }
+                    } else {
+                        const int64_t idx=bc*hw+xy;
+                        if constexpr (Backward) {
+                            const float go=upstream<T>(static_cast<float>(args.go[args.reduction==2 ? idx : 0]),factor);
+                            coefficients<T>(args.state,idx,args.total,go,args.cache_planes,args.need_p,args.need_t,sums);
+                        } else {
+                            add_moments<T>(sums,static_cast<float>(args.p[idx]),static_cast<float>(args.t[idx]),1.f);
+                        }
+                    }
+                    #pragma unroll
+                    for (int q=0; q<5; ++q) if (q<planes)
+                        zbuffer[q*zstride+ly*columns+lx]=rounded<T>(sums[q]);
                 }
-                for (int q=0; q<planes; ++q) memory[q*positions+pos]=c[q];
-            } else {
-                for (int q=0; q<planes; ++q)
-                    memory[q*positions+pos]=valid ? static_cast<float>(args.source[q*args.total+idx]) : 0.f;
-            }
-        }
-        __syncthreads();
-        for (int tap=0; tap<count; ++tap) {
-            const int pos=tid+tap*columns;
-            const float weight=args.weights[base+tap];
-            if constexpr (First && !Backward) {
-                add_moments<T>(sums,memory[pos],memory[positions+pos],weight);
-            } else {
-                for (int q=0; q<planes; ++q) sums[q]+=weight*memory[q*positions+pos];
-            }
-        }
-        __syncthreads();
-    }
-    const int64_t a=a0+tid/columns, x=x0+tid%columns;
-    float value=0.f;
-    if (a<length && x<args.w) {
-        const int64_t idx=origin+a*stride+x;
-        for (int q=0; q<planes; ++q) sums[q]=rounded<T>(sums[q]);
-        if constexpr (Final && Backward) {
-            write_gradients(sums,args.p,args.t,args.gp,args.gt,idx,args.need_p,args.need_t);
-        } else {
-            for (int q=0; q<planes; ++q) args.dest[q*args.total+idx]=static_cast<T>(sums[q]);
-            if constexpr (Final) {
-                value=ncc_value(sums,args.volume,args.nr,args.dr);
-                if (args.reduction==2) args.loss[idx]=static_cast<T>(value);
-            }
-        }
-    }
-    if constexpr (Final && !Backward) {
-        if (args.reduction!=2) {
-            __syncthreads();
-            memory[tid]=value;
-            __syncthreads();
-            for (int step=AXIS_THREADS/2; step; step/=2) {
-                if (tid<step) memory[tid]+=memory[tid+step];
+                __syncthreads();
+                for (int pos=tid; pos<active_rows*nx; pos+=STREAM_THREADS) {
+                    const int oy=pos/nx, lx=pos%nx, at=oy*columns+lx;
+                    float sums[5] = {};
+                    #pragma unroll
+                    for (int q=0; q<5; ++q) if (q<planes) sums[q]=ybuffer[q*ystride+at];
+                    for (int ly=0; ly<ny; ++ly) {
+                        const int64_t tap=yb+ly-y0-oy+radius;
+                        if (tap>=0 && tap<args.k) {
+                            const float weight=args.weights[tap];
+                            #pragma unroll
+                            for (int q=0; q<5; ++q) if (q<planes)
+                                sums[q]+=weight*zbuffer[q*zstride+ly*columns+lx];
+                        }
+                    }
+                    #pragma unroll
+                    for (int q=0; q<5; ++q) if (q<planes) ybuffer[q*ystride+at]=sums[q];
+                }
                 __syncthreads();
             }
-            if (tid==0) args.loss[block]=static_cast<T>(memory[0]);
+            const int ox=tid%STREAM_X;
+            if (ox<active_cols) {
+                const int64_t first=max(int64_t(0),xb-x0-ox+radius);
+                const int64_t last=min(args.k,xb+nx-x0-ox+radius);
+                for (int64_t tap=first; tap<last; ++tap) {
+                    const int lx=static_cast<int>(x0+ox-radius+tap-xb);
+                    const float weight=args.weights[tap];
+                    #pragma unroll
+                    for (int o=0; o<OWNED; ++o) {
+                        const int oy=tid/STREAM_X+o*(STREAM_THREADS/STREAM_X);
+                        if (oy<active_rows) {
+                            #pragma unroll
+                            for (int q=0; q<5; ++q) if (q<planes)
+                                accum[o][q]+=weight*rounded<T>(ybuffer[q*ystride+oy*columns+lx]);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
         }
+        float value=0.f;
+        #pragma unroll
+        for (int o=0; o<OWNED; ++o) {
+            const int oy=tid/STREAM_X+o*(STREAM_THREADS/STREAM_X), ox=tid%STREAM_X;
+            if (oy<active_rows && ox<active_cols) {
+                const int64_t idx=(bc*args.d+z0)*hw+(y0+oy)*args.w+x0+ox;
+                #pragma unroll
+                for (int q=0; q<5; ++q) if (q<planes) accum[o][q]=rounded<T>(accum[o][q]);
+                if constexpr (Backward) {
+                    write_gradients(accum[o],args.p,args.t,args.gp,args.gt,idx,args.need_p,args.need_t);
+                } else {
+                    save_factors<T>(accum[o],args.saved,idx,args.total,args.volume,args.dr,args.reduction,args.cache_planes,args.single_target);
+                    const float loss=ncc_value(accum[o],args.volume,args.nr,args.dr);
+                    if (args.reduction==2) args.loss[idx]=static_cast<T>(loss);
+                    else value+=loss;
+                }
+            }
+        }
+        if constexpr (!Backward) {
+            if (args.reduction!=2) {
+                reduction[tid]=value;
+                __syncthreads();
+                for (int step=STREAM_THREADS/2; step; step/=2) {
+                    if (tid<step) reduction[tid]+=reduction[tid+step];
+                    __syncthreads();
+                }
+                if (tid==0) args.loss[tile]=static_cast<T>(reduction[0]);
+            }
+        }
+        __syncthreads();
     }
 }
 
 template<typename T>
-__global__ void pointwise_backward(AxisArgs<T> args) {
+__global__ void pointwise_backward(StreamArgs<T> args) {
     const int64_t idx=static_cast<int64_t>(blockIdx.x)*blockDim.x+threadIdx.x;
     if (idx>=args.total) return;
     const float factor=args.reduction==0 ? args.volume/static_cast<float>(args.total) : args.volume;
-    const float go=rounded<T>(static_cast<float>(args.go[args.reduction==2 ? idx : 0])*factor);
+    const float go=upstream<T>(static_cast<float>(args.go[args.reduction==2 ? idx : 0]),factor);
     float c[5] = {};
-    coefficients(args.source,idx,args.total,go,args.volume,args.dr,args.need_p,args.need_t,c);
+    coefficients<T>(args.state,idx,args.total,go,args.cache_planes,args.need_p,args.need_t,c);
     write_gradients(c,args.p,args.t,args.gp,args.gt,idx,args.need_p,args.need_t);
 }
 
 template<typename T>
-AxisArgs<T> axis_args(const torch::Tensor& p,const torch::Tensor& t,const torch::Tensor& w,
-                      Reduction reduction,float nr,float dr) {
-    AxisArgs<T> args;
+StreamArgs<T> stream_args(const torch::Tensor& p,const torch::Tensor& t,const torch::Tensor& w,
+                          Reduction reduction,float nr,float dr) {
+    StreamArgs<T> args;
     args.p=p.data_ptr<T>(); args.t=t.data_ptr<T>(); args.weights=w.data_ptr<float>();
     args.d=p.dim()==5 ? p.size(-3) : 1; args.h=p.size(-2); args.w=p.size(-1);
     args.total=p.numel(); args.k=w.numel();
@@ -406,68 +508,61 @@ AxisArgs<T> axis_args(const torch::Tensor& p,const torch::Tensor& t,const torch:
     return args;
 }
 
-template<int Axis,bool Backward,bool First,bool Final,typename T>
-void launch_axis(AxisArgs<T> args,const torch::Tensor& p) {
-    tiled_axis<Axis,Backward,First,Final,T><<<axis_blocks(p,Axis),AXIS_THREADS,AXIS_SHARED,
-        at::cuda::getCurrentCUDAStream()>>>(args);
+template<int Dim,int Rows,bool Backward,typename T>
+void launch_stream(StreamArgs<T> args,const torch::Tensor& p) {
+    const int planes=Backward && !(args.need_p && args.need_t) ? 3 : 5;
+    args.columns=static_cast<int>(std::min<int64_t>(STREAM_CHUNK_X,args.w));
+    args.rows=static_cast<int>(std::min<int64_t>(Rows,args.h));
+    args.chunk_rows=static_cast<int>(std::min<int64_t>(STREAM_CHUNK_Y,args.h));
+    args.stride=int64_t(planes)*(args.rows+args.chunk_rows)*args.columns;
+    args.tiles=stream_tiles(p,Rows);
+    const int64_t bytes=args.stride*sizeof(float);
+    const int64_t budget=std::max(bytes,std::min<int64_t>(STREAM_BUDGET,2*p.numel()*p.element_size()));
+    const auto* props=at::cuda::getDeviceProperties(p.get_device());
+    const int64_t workers=std::min({args.tiles,int64_t(props->multiProcessorCount)*2,budget/bytes});
+    torch::Tensor workspace=torch::empty({workers,args.stride},p.options().dtype(at::kFloat));
+    torch::Tensor queue=torch::zeros({1},p.options().dtype(at::kLong));
+    args.scratch=workspace.data_ptr<float>();
+    args.queue=reinterpret_cast<unsigned long long*>(queue.data_ptr<int64_t>());
+    streamed_tile<Dim,Rows,Backward,T><<<workers,STREAM_THREADS,0,at::cuda::getCurrentCUDAStream()>>>(args);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template<bool Backward,typename T>
+void launch_stream(StreamArgs<T> args,const torch::Tensor& p) {
+    if (p.dim()==5) {
+        if (stream_rows(args.k,Backward)==16) launch_stream<3,16,Backward>(args,p);
+        else launch_stream<3,32,Backward>(args,p);
+    } else {
+        if (stream_rows(args.k,Backward)==16) launch_stream<2,16,Backward>(args,p);
+        else launch_stream<2,32,Backward>(args,p);
+    }
 }
 
 template<typename T>
 void streamed_forward(const torch::Tensor& p,const torch::Tensor& t,const torch::Tensor& w,
-                      torch::Tensor& stats,torch::Tensor& out,Reduction reduction,float nr,float dr) {
-    auto args=axis_args<T>(p,t,w,reduction,nr,dr);
-    args.loss=out.data_ptr<T>();
-    if (w.numel()==1) {
-        args.dest=stats.data_ptr<T>();
-        launch_axis<0,false,true,true>(args,p);
-        return;
-    }
-    auto buffer=torch::empty_like(stats);
-    if (p.dim()==5) {
-        args.dest=stats.data_ptr<T>();
-        launch_axis<2,false,true,false>(args,p);
-        args.source=stats.data_ptr<T>(); args.dest=buffer.data_ptr<T>();
-        launch_axis<1,false,false,false>(args,p);
-    } else {
-        args.dest=buffer.data_ptr<T>();
-        launch_axis<1,false,true,false>(args,p);
-    }
-    args.source=buffer.data_ptr<T>(); args.dest=stats.data_ptr<T>();
-    launch_axis<0,false,false,true>(args,p);
+                      torch::Tensor& state,torch::Tensor& out,Reduction reduction,float nr,float dr) {
+    auto args=stream_args<T>(p,t,w,reduction,nr,dr);
+    args.saved=state.data_ptr<float>(); args.loss=out.data_ptr<T>();
+    args.cache_planes=state.size(0);
+    args.single_target=!p.requires_grad() && t.requires_grad();
+    launch_stream<false>(args,p);
 }
 
 template<typename T>
-void streamed_backward(const torch::Tensor& stats,const torch::Tensor& p,const torch::Tensor& t,
+void streamed_backward(const torch::Tensor& state,const torch::Tensor& p,const torch::Tensor& t,
                        const torch::Tensor& w,const torch::Tensor& go,torch::Tensor& gp,torch::Tensor& gt,
                        Reduction reduction,float dr,bool ants,bool need_p,bool need_t) {
-    auto args=axis_args<T>(p,t,w,reduction,0.f,dr);
-    args.source=stats.data_ptr<T>(); args.go=go.data_ptr<T>();
+    auto args=stream_args<T>(p,t,w,reduction,0.f,dr);
+    args.state=state.data_ptr<float>(); args.go=go.data_ptr<T>(); args.cache_planes=state.size(0);
     args.need_p=need_p; args.need_t=need_t;
     args.gp=need_p ? gp.data_ptr<T>() : nullptr; args.gt=need_t ? gt.data_ptr<T>() : nullptr;
     if (ants || w.numel()==1) {
-        pointwise_backward<<<(p.numel()+AXIS_THREADS-1)/AXIS_THREADS,AXIS_THREADS,0,
+        pointwise_backward<<<(p.numel()+STREAM_THREADS-1)/STREAM_THREADS,STREAM_THREADS,0,
             at::cuda::getCurrentCUDAStream()>>>(args);
         return;
     }
-    const int planes=need_p && need_t ? 5 : 3;
-    auto first=torch::empty({planes,p.numel()},p.options());
-    args.dest=first.data_ptr<T>();
-    if (p.dim()==5) {
-        launch_axis<2,true,true,false>(args,p);
-        // Once the slow-axis pass finishes, original statistics are dead unless
-        // autograd retains the graph. Reuse them only for a nonretained backward.
-        auto middle=torch::autograd::get_current_graph_task_keep_graph()
-            ? torch::empty({planes,p.numel()},p.options()) : stats;
-        args.source=first.data_ptr<T>(); args.dest=middle.data_ptr<T>();
-        launch_axis<1,true,false,false>(args,p);
-        args.source=middle.data_ptr<T>();
-        launch_axis<0,true,false,true>(args,p);
-    } else {
-        launch_axis<1,true,true,false>(args,p);
-        args.source=first.data_ptr<T>();
-        launch_axis<0,true,false,true>(args,p);
-    }
+    launch_stream<true>(args,p);
 }
 
 bool full_tile_supported(const torch::Tensor& input,int64_t k,bool both,bool ants) {
@@ -491,8 +586,8 @@ void launch_forward(const torch::Tensor& p, const torch::Tensor& t, const torch:
     if (shared>at::cuda::getDeviceProperties(p.get_device())->sharedMemPerBlock)
         C10_CUDA_CHECK(cudaFuncSetAttribute(tiled_forward<Dim,K,T>,cudaFuncAttributeMaxDynamicSharedMemorySize,shared));
     tiled_forward<Dim,K,T><<<grid,TX*TY*(Dim==3 ? TZ : 1),shared,at::cuda::getCurrentCUDAStream()>>>(
-        p.data_ptr<T>(),t.data_ptr<T>(),w.data_ptr<float>(),stats.data_ptr<T>(),out.data_ptr<T>(),
-        D,H,W,p.numel(),reduction_id(reduction),nr,dr);
+        p.data_ptr<T>(),t.data_ptr<T>(),w.data_ptr<float>(),stats.data_ptr<float>(),out.data_ptr<T>(),
+        D,H,W,p.numel(),reduction_id(reduction),nr,dr,stats.size(0),!p.requires_grad() && t.requires_grad());
 }
 
 template<int Dim, int K, typename T>
@@ -506,9 +601,9 @@ void launch_backward(const torch::Tensor& stats,const torch::Tensor& p,const tor
     if (shared>at::cuda::getDeviceProperties(p.get_device())->sharedMemPerBlock)
         C10_CUDA_CHECK(cudaFuncSetAttribute(tiled_backward<Dim,K,T>,cudaFuncAttributeMaxDynamicSharedMemorySize,shared));
     tiled_backward<Dim,K,T><<<grid,TX*TY*(Dim==3 ? TZ : 1),shared,at::cuda::getCurrentCUDAStream()>>>(
-        stats.data_ptr<T>(),p.data_ptr<T>(),t.data_ptr<T>(),w.data_ptr<float>(),go.data_ptr<T>(),
+        stats.data_ptr<float>(),p.data_ptr<T>(),t.data_ptr<T>(),w.data_ptr<float>(),go.data_ptr<T>(),
         need_p ? gp.data_ptr<T>() : nullptr,need_t ? gt.data_ptr<T>() : nullptr,
-        D,H,W,p.numel(),reduction_id(reduction),dr,ants,need_p,need_t);
+        D,H,W,p.numel(),reduction_id(reduction),dr,ants,need_p,need_t,stats.size(0));
 }
 
 #define DISPATCH_K(LAUNCH, ...) \
@@ -525,9 +620,7 @@ bool cc_tiled_supported(torch::Tensor input,int64_t k,bool both,bool ants) {
         (input.scalar_type()!=at::kFloat && input.scalar_type()!=at::kBFloat16 && input.scalar_type()!=at::kHalf)) return false;
     if (full_tile_supported(input,k,both,ants)) return true;
     const auto* props=at::cuda::getDeviceProperties(input.get_device());
-    for (int axis=0; axis<input.dim()-2; ++axis)
-        if (axis_blocks(input,axis)>props->maxGridSize[0]) return false;
-    return AXIS_SHARED<=props->sharedMemPerBlock;
+    return props->maxThreadsPerBlock>=STREAM_THREADS && props->sharedMemPerBlock>=STREAM_THREADS*sizeof(float)+sizeof(int64_t);
 }
 
 std::vector<torch::Tensor> cc_tiled_forward(torch::Tensor p,torch::Tensor t,torch::Tensor w,
@@ -535,11 +628,11 @@ std::vector<torch::Tensor> cc_tiled_forward(torch::Tensor p,torch::Tensor t,torc
     check_inputs(p,t,w);
     TORCH_CHECK(cc_tiled_supported(p,w.numel(),both,ants),"tiled cc unsupported dtype/window/device resources");
     const c10::cuda::CUDAGuard guard(p.device());
-    auto stats=torch::empty({5,p.numel()},p.options());
+    auto stats=torch::empty({both ? 5 : 3,p.numel()},p.options().dtype(at::kFloat));
     const int dim=p.dim()-2;
     const bool full=full_tile_supported(p,w.numel(),both,ants);
     const auto grid=tile_grid(p);
-    const int64_t blocks=full ? grid[0]*grid[1]*grid[2] : axis_blocks(p,0);
+    const int64_t blocks=full ? grid[0]*grid[1]*grid[2] : stream_tiles(p,stream_rows(w.numel()));
     auto out=reduction==Reduction::NONE ? torch::empty_like(p) : torch::empty({blocks},p.options());
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf,at::kBFloat16,p.scalar_type(),"cc_tiled_forward",[&] {
         if (!full) streamed_forward<scalar_t>(p,t,w,stats,out,reduction,nr,dr);
@@ -559,7 +652,9 @@ std::vector<torch::Tensor> cc_tiled_backward(torch::Tensor stats,torch::Tensor p
                                           float dr,bool ants,bool need_p,bool need_t) {
     check_inputs(p,t,w);
     TORCH_CHECK(cc_tiled_supported(p,w.numel(),need_p && need_t,ants),"tiled cc unsupported resources");
-    TORCH_CHECK(stats.device()==p.device() && stats.dtype()==p.dtype() && stats.is_contiguous() && stats.numel()==5*p.numel(),"invalid tiled cc saved statistics");
+    TORCH_CHECK(stats.device()==p.device() && stats.scalar_type()==at::kFloat && stats.is_contiguous() && stats.dim()==2 &&
+                (stats.size(0)==3 || stats.size(0)==5) && stats.size(1)==p.numel() &&
+                (!(need_p && need_t) || stats.size(0)==5),"invalid tiled cc compact state");
     TORCH_CHECK(go.device()==p.device() && go.dtype()==p.dtype() && go.is_contiguous() &&
                 go.numel()==(reduction==Reduction::NONE ? p.numel() : 1),"invalid tiled cc upstream gradient");
     const c10::cuda::CUDAGuard guard(p.device());

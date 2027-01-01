@@ -13,7 +13,6 @@ import time
 import numpy as np
 import SimpleITK as sitk
 import torch
-import fireants_fused_ops as ffo
 from torch.nn import functional as F
 
 from fireants.io.image import Image, BatchedImages
@@ -47,10 +46,7 @@ def main():
     manifest = args.dataset/'OASIS_dataset.json'
     pairs = json.loads(manifest.read_text())['registration_val']
     source_root = Path(__file__).resolve().parents[1]
-    metadata = dict(schema_version=3,
-                    cc_state_version=getattr(ffo, 'cc_tiled_state_version', 1),
-                    fused_smoothing=hasattr(ffo, 'smooth_field'),
-                    extension_sha256=hashlib.sha256(Path(ffo.__file__).read_bytes()).hexdigest(), gpu=torch.cuda.get_device_name(), torch=torch.__version__,
+    metadata = dict(schema_version=2, gpu=torch.cuda.get_device_name(), torch=torch.__version__,
                     dataset=str(args.dataset.resolve()), part=args.part, parts=args.parts, seed=17,
                     compose_n=1, scaledown=True,
                     dtype='float32', scales=[4, 2, 1], iterations=[200, 100, 50],
@@ -64,11 +60,7 @@ def main():
                         (source_root/path).read_bytes() for path in (
                             'fireants/losses/fusedcc.py', 'fireants/losses/untiled_fusedcc.py',
                             'fireants/registration/abstract.py', 'fused_ops/src/TiledCrossCorrelation.cu',
-                            'scripts/benchmark_tiled_fusedcc.py', 'fireants/utils/field_smoothing.py',
-                            'fireants/utils/util.py', 'fireants/registration/greedy.py',
-                            'fireants/registration/optimizers/adam.py',
-                            'fireants/registration/optimizers/sgd.py',
-                            'fused_ops/src/FieldSmoothing.cu'))).hexdigest())
+                            'scripts/benchmark_tiled_fusedcc.py'))).hexdigest())
     metadata_path = args.output.with_suffix('.metadata.json')
     if metadata_path.exists():
         if json.loads(metadata_path.read_text()) != metadata:

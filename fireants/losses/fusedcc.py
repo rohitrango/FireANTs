@@ -41,6 +41,30 @@ reduction_table = {
     'mean': ffo.Reduction.MEAN
 }
 
+
+class FusedNCCTiled(torch.autograd.Function):
+    """Small-window filtering with the existing fusedcc forward/backward formulas."""
+
+    @staticmethod
+    def forward(ctx, pred, target, weights, nr, dr, reduction, ants_gradient):
+        reduction = reduction_table[reduction]
+        out, stats = ffo.cc_tiled_forward(
+            pred, target, weights, reduction, nr, dr,
+            pred.requires_grad and target.requires_grad, ants_gradient)
+        ctx.save_for_backward(stats, pred, target, weights)
+        ctx.reduction, ctx.dr, ctx.ants_gradient = reduction, dr, ants_gradient
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        stats, pred, target, weights = ctx.saved_tensors
+        need_pred, need_target = ctx.needs_input_grad[:2]
+        grad_pred, grad_target = ffo.cc_tiled_backward(
+            stats, pred, target, weights, grad_output.contiguous(),
+            ctx.reduction, ctx.dr, ctx.ants_gradient, need_pred, need_target)
+        return (grad_pred if need_pred else None, grad_target if need_target else None,
+                None, None, None, None, None)
+
 class FusedNCC3d(torch.autograd.Function):
     @staticmethod
     def forward(ctx, input_img, target_img, kernel_size, nr, dr, reduction, use_ants_gradient, use_separable):
@@ -684,6 +708,7 @@ class FusedLocalNormalizedCrossCorrelationLoss(nn.Module):
         # masked params
         masked: bool = False,
         mask_mode: str = DEFAULT_MASK_MODE,
+        use_tiled: bool = True,
     ) -> None:
         """
         Args:
@@ -696,6 +721,9 @@ class FusedLocalNormalizedCrossCorrelationLoss(nn.Module):
                 - ``"sum"``: the output will be summed.
             smooth_nr: a small constant added to the numerator to avoid nan.
             smooth_dr: a small constant added to the denominator to avoid nan.
+            use_tiled: use shared-memory tiled CUDA filtering for windows 3, 5, 7, 9.
+                Defaults to True. Larger windows and unsupported devices/dtypes use
+                the existing implementation. Set False to force that implementation.
         """
         super().__init__()
         self.ndim = spatial_dims
@@ -720,6 +748,8 @@ class FusedLocalNormalizedCrossCorrelationLoss(nn.Module):
         self.smooth_dr = float(smooth_dr) * kernel_vol
         self.use_ants_gradient = use_ants_gradient
         self.use_separable = use_separable
+        self.use_tiled = use_tiled
+        self._tiled_weights = {}
 
         # masked params
         self.masked = masked
@@ -781,6 +811,29 @@ class FusedLocalNormalizedCrossCorrelationLoss(nn.Module):
             pred, target = target, pred
 
         pred, target = pred.contiguous(), target.contiguous()
+
+        if (self.use_tiled and hasattr(ffo, 'cc_tiled_supported')
+                and ffo.cc_tiled_supported(pred, self.kernel_size,
+                                           pred.requires_grad and target.requires_grad,
+                                           self.use_ants_gradient)):
+            key = (pred.device, pred.dtype, self.kernel_size, self.kernel_type, self.sigma)
+            if key not in self._tiled_weights:
+                if self.kernel_type == 'rectangular':
+                    weights = torch.ones(self.kernel_size, device=pred.device, dtype=pred.dtype) / self.kernel_size
+                elif self.kernel_type == 'gaussian':
+                    # Use the center of the tap-count rounding interval. The
+                    # legacy edge value can lose two taps for e.g. sigma=.7.
+                    truncated = (self.kernel_size // 2) / self.sigma
+                    weights = gaussian_1d(
+                        torch.tensor(self.sigma, device=pred.device, dtype=pred.dtype),
+                        truncated=truncated, approx='sampled')
+                    assert weights.numel() == self.kernel_size, 'kernel size does not match'
+                else:
+                    raise ValueError(f'Unsupported kernel type: {self.kernel_type}')
+                self._tiled_weights[key] = weights.float().contiguous()
+            return -FusedNCCTiled.apply(
+                pred, target, self._tiled_weights[key], self.smooth_nr, self.smooth_dr,
+                self.reduction, self.use_ants_gradient)
 
         if self.ndim == 2:
             # 2D case

@@ -18,6 +18,7 @@ from torch.nn import functional as F
 from fireants.io.image import Image, BatchedImages
 from fireants.losses.fusedcc import FusedLocalNormalizedCrossCorrelationLoss
 from fireants.registration.greedy import GreedyRegistration
+from scripts.benchmark_tiled_fusedcc import comparison_backend
 
 
 def dice(fixed, moved):
@@ -62,9 +63,10 @@ def main():
                     for scale in (4, 2, 1):
                         p = torch.rand(1, 1, 192//scale, 224//scale, 160//scale, device='cuda', requires_grad=True)
                         t = torch.rand_like(p)
-                        loss = FusedLocalNormalizedCrossCorrelationLoss(3, kernel_size=k, kernel_type=kind,
-                            use_ants_gradient=ants, use_tiled=tiled)(p, t)
-                        loss.backward()
+                        with comparison_backend(tiled):
+                            loss = FusedLocalNormalizedCrossCorrelationLoss(3, kernel_size=k, kernel_type=kind,
+                                use_ants_gradient=ants)(p, t)
+                            loss.backward()
                         del p, t, loss
     for index, pair in enumerate(pairs):
         if index % args.parts != args.part:
@@ -84,7 +86,7 @@ def main():
                         gc.collect()
                         torch.manual_seed(17)
                         loss = FusedLocalNormalizedCrossCorrelationLoss(3, kernel_size=k, kernel_type=kind,
-                            use_ants_gradient=ants, use_tiled=tiled)
+                            use_ants_gradient=ants)
                         registration = GreedyRegistration([4, 2, 1], [200, 100, 50],
                             images['fixed'], images['moving'], loss_type='custom', custom_loss=loss,
                             optimizer='Adam', optimizer_lr=.25,
@@ -94,7 +96,8 @@ def main():
                         torch.cuda.synchronize()
                         torch.cuda.reset_peak_memory_stats()
                         start = time.perf_counter()
-                        registration.optimize()
+                        with comparison_backend(tiled):
+                            registration.optimize()
                         torch.cuda.synchronize()
                         seconds = time.perf_counter()-start
                         peak = torch.cuda.max_memory_allocated()

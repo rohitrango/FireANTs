@@ -1,5 +1,7 @@
 """Compare tiled and legacy fusedcc loss time/memory without changing its math."""
 import argparse
+from contextlib import nullcontext
+from unittest.mock import patch
 import gc
 import json
 import statistics
@@ -7,55 +9,64 @@ import time
 from pathlib import Path
 
 import torch
+import fireants_fused_ops as ffo
 import torch.nn.functional as F
 
 from fireants.losses.fusedcc import FusedLocalNormalizedCrossCorrelationLoss
 
 
+def comparison_backend(tiled):
+    """Disable capability detection only for the benchmark's legacy reference."""
+    return nullcontext() if tiled else patch.object(
+        ffo, 'cc_tiled_supported', return_value=False, create=True)
+
+
 def evaluate(p, t, tiled, kind, k, ants, both):
-    p = p.detach().clone().requires_grad_()
-    t = t.detach().clone().requires_grad_(both)
-    loss = FusedLocalNormalizedCrossCorrelationLoss(
-        3, kernel_size=k, kernel_type=kind, use_ants_gradient=ants, use_tiled=tiled)
-    value = loss(p, t)
-    value.backward()
-    return float(value.detach()), p.grad.float().cpu(), t.grad.float().cpu() if both else None
+    with comparison_backend(tiled):
+        p = p.detach().clone().requires_grad_()
+        t = t.detach().clone().requires_grad_(both)
+        loss = FusedLocalNormalizedCrossCorrelationLoss(
+            3, kernel_size=k, kernel_type=kind, use_ants_gradient=ants)
+        value = loss(p, t)
+        value.backward()
+        return float(value.detach()), p.grad.float().cpu(), t.grad.float().cpu() if both else None
 
 
 def measure(p, t, tiled, kind, k, ants, both, warmup, repeats):
-    loss = FusedLocalNormalizedCrossCorrelationLoss(
-        3, kernel_size=k, kernel_type=kind, use_ants_gradient=ants, use_tiled=tiled)
-    p = p.detach().clone().requires_grad_()
-    t = t.detach().clone().requires_grad_(both)
-    for _ in range(warmup):
-        p.grad = t.grad = None
-        value = loss(p, t)
-        value.backward()
-        del value
-    p.grad = t.grad = None
-    torch.cuda.synchronize()
-    base = torch.cuda.memory_allocated()
-    samples = []
-    for _ in range(repeats):
+    with comparison_backend(tiled):
+        loss = FusedLocalNormalizedCrossCorrelationLoss(
+            3, kernel_size=k, kernel_type=kind, use_ants_gradient=ants)
+        p = p.detach().clone().requires_grad_()
+        t = t.detach().clone().requires_grad_(both)
+        for _ in range(warmup):
+            p.grad = t.grad = None
+            value = loss(p, t)
+            value.backward()
+            del value
         p.grad = t.grad = None
         torch.cuda.synchronize()
-        torch.cuda.reset_peak_memory_stats()
-        a, b, c = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
-        wall = time.perf_counter()
-        a.record()
-        value = loss(p, t)
-        b.record()
-        value.backward()
-        c.record()
-        c.synchronize()
-        samples.append(dict(forward_ms=a.elapsed_time(b), backward_ms=b.elapsed_time(c),
-                            total_ms=a.elapsed_time(c), wall_ms=1000*(time.perf_counter()-wall),
-                            peak_bytes=torch.cuda.max_memory_allocated(),
-                            peak_increment_bytes=torch.cuda.max_memory_allocated()-base))
-        del value
-    p.grad = t.grad = None
-    return {key: {'median': statistics.median(s[key] for s in samples),
-                  'max': max(s[key] for s in samples)} for key in samples[0]}
+        base = torch.cuda.memory_allocated()
+        samples = []
+        for _ in range(repeats):
+            p.grad = t.grad = None
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            a, b, c = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
+            wall = time.perf_counter()
+            a.record()
+            value = loss(p, t)
+            b.record()
+            value.backward()
+            c.record()
+            c.synchronize()
+            samples.append(dict(forward_ms=a.elapsed_time(b), backward_ms=b.elapsed_time(c),
+                                total_ms=a.elapsed_time(c), wall_ms=1000*(time.perf_counter()-wall),
+                                peak_bytes=torch.cuda.max_memory_allocated(),
+                                peak_increment_bytes=torch.cuda.max_memory_allocated()-base))
+            del value
+        p.grad = t.grad = None
+        return {key: {'median': statistics.median(s[key] for s in samples),
+                      'max': max(s[key] for s in samples)} for key in samples[0]}
 
 
 def gradient_metrics(a, b):

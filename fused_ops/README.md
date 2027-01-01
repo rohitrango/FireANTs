@@ -139,7 +139,7 @@ from fireants.losses.fusedcc import FusedLocalNormalizedCrossCorrelationLoss
 
 loss = FusedLocalNormalizedCrossCorrelationLoss(
     spatial_dims=3, kernel_size=7, kernel_type="gaussian",
-    use_ants_gradient=True, use_tiled=True,
+    use_ants_gradient=True,
 )
 value = loss(prediction, target)
 value.backward()
@@ -149,7 +149,9 @@ Rebuild `fireants_fused_ops` to enable the tiled kernels. An older extension,
 FP64 inputs, or insufficient device shared memory automatically selects the
 existing path. Supported tiled input dtypes are FP32, BF16, and FP16. For example,
 the 3D window-9 backward with both image gradients needs about 90 KiB of shared
-memory per block. Set `use_tiled=False` to force the existing path for comparisons.
+memory per block. Backend selection is automatic; there is no separate mode or
+constructor option. Benchmark scripts disable capability detection only while
+running the legacy reference.
 
 The kernels preserve fusedcc's normalization, regularizers, Gaussian taps, and
 backward formulas, including its ANTs approximation. They retain five filtered

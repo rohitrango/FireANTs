@@ -1,4 +1,7 @@
 """Tiled kernels must preserve fusedcc semantics, including its ANTs gradient."""
+from contextlib import nullcontext
+from unittest.mock import patch
+
 import pytest
 import torch
 
@@ -29,8 +32,10 @@ def pair(dim, dtype=torch.float32, shape=None):
 def run(p, t, dim, tiled, gradients='both', upstream=None, **options):
     p = p.detach().clone().requires_grad_(gradients != 'target')
     t = t.detach().clone().requires_grad_(gradients != 'pred')
-    loss = FusedLocalNormalizedCrossCorrelationLoss(dim, use_tiled=tiled, **options)
-    value = loss(p, t)
+    loss = FusedLocalNormalizedCrossCorrelationLoss(dim, **options)
+    # Exercise the old reference without adding a user-facing backend mode.
+    with nullcontext() if tiled else patch.object(ffo, 'cc_tiled_supported', return_value=False, create=True):
+        value = loss(p, t)
     if upstream is None:
         upstream = torch.full_like(value, -.37)
     value.backward(upstream)
@@ -144,14 +149,16 @@ def test_noncontiguous_inputs_and_multiscale_windows(dim):
     p, t = pair(dim)
     p, t = p.transpose(-1, -2), t.transpose(-1, -2)
     compare(p, t, dim, kernel_size=5, use_ants_gradient=False)
-    old = FusedLocalNormalizedCrossCorrelationLoss(dim, kernel_size=[9, 7, 3, 11], use_tiled=False)
-    new = FusedLocalNormalizedCrossCorrelationLoss(dim, kernel_size=[9, 7, 3, 11], use_tiled=True)
+    old = FusedLocalNormalizedCrossCorrelationLoss(dim, kernel_size=[9, 7, 3, 11])
+    new = FusedLocalNormalizedCrossCorrelationLoss(dim, kernel_size=[9, 7, 3, 11])
     for loss in (old, new):
         loss.set_scales([8, 4, 2, 1])
     for scale in (8, 4, 2, 1):
         for loss in (old, new):
             loss.set_current_scale_and_iterations(scale, 2)
-        torch.testing.assert_close(new(p, t), old(p, t), rtol=5e-5, atol=2e-6)
+        with patch.object(ffo, 'cc_tiled_supported', return_value=False):
+            reference = old(p, t)
+        torch.testing.assert_close(new(p, t), reference, rtol=5e-5, atol=2e-6)
 
 
 @pytest.mark.parametrize('dim', [2, 3])
@@ -185,3 +192,12 @@ def test_older_extensions_fall_back(monkeypatch):
     p, t = pair(3)
     monkeypatch.delattr(ffo, 'cc_tiled_supported')
     compare(p, t, 3, kernel_size=7, use_ants_gradient=False)
+
+
+@pytest.mark.parametrize('dim', [2, 3])
+@pytest.mark.parametrize('k', [3, 5, 7, 9, 11, 13])
+def test_backend_is_selected_automatically(dim, k):
+    p, t = pair(dim)
+    with patch.object(ffo, 'cc_tiled_forward', wraps=ffo.cc_tiled_forward) as tiled:
+        FusedLocalNormalizedCrossCorrelationLoss(dim, kernel_size=k)(p, t)
+    assert tiled.call_count == int(k < 11)

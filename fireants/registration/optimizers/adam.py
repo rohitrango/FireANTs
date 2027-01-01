@@ -19,6 +19,7 @@ from torch.nn import functional as F
 # from fireants.utils.imageutils import compute_inverse_warp_displacement
 from fireants.utils.imageutils import jacobian as jacobian_fn
 from fireants.losses.cc import separable_filtering
+from fireants.utils.field_smoothing import smooth_field
 from fireants.interpolator import fireants_interpolator
 from fireants.registration.distributed.utils import add_distributed_padding, crop_distributed_padding
 import logging
@@ -93,20 +94,21 @@ def _get_smoothing_wrapper(optimizer):
     permute_imgtov = optimizer.permute_imgtov
 
     if gp_size <= 1:
-        def smoothing_wrapper_nodist(tensor, kernels, padding=0):
-            # tensor is a warp field
-            tensor = separable_filtering(tensor.permute(*permute_vtoimg).contiguous(), kernels).permute(*permute_imgtov).contiguous()
-            return tensor
+        def smoothing_wrapper_nodist(tensor, kernels, padding=0, out=None):
+            return smooth_field(tensor, kernels, out=out)
         return smoothing_wrapper_nodist
     else:
         # write a distributed version
         dim_to_shard = optimizer.dim_to_shard
-        def smoothing_wrapper_dist(tensor, kernels, padding=0):
+        def smoothing_wrapper_dist(tensor, kernels, padding=0, out=None):
             if padding > 0:
                 tensor = add_distributed_padding(tensor, padding, dim_to_shard-1) # 2 will be added to dim_to_shard anyway
             tensor = separable_filtering(tensor.permute(*permute_vtoimg).contiguous(), kernels).permute(*permute_imgtov).contiguous()
             if padding > 0:
                 tensor = crop_distributed_padding(tensor, padding, dim_to_shard-1)
+            if out is not None:
+                out.copy_(tensor)
+                return out
             return tensor
         return smoothing_wrapper_dist
 
@@ -332,5 +334,5 @@ class WarpAdam:
             # w = grad
             # smooth result if asked for
             if self.smoothing_gaussians is not None:
-                grad = self.smoothing_wrapper(grad, self.smoothing_gaussians, self.padding_smoothing)
+                grad = self.smoothing_wrapper(grad, self.smoothing_gaussians, self.padding_smoothing, out=self.warp.data)
             self.warp.data.copy_(grad)

@@ -21,6 +21,7 @@
 #include "FusedGridComposer.h"
 #include "FusedGenerateGrid.h"
 #include "GaussianBlurFFT.h"
+#include "FieldSmoothing.h"
 #include "MutualInformation.h"
 #include "common.h"
 
@@ -39,6 +40,9 @@ PYBIND11_MODULE(fireants_fused_ops, m) {
 
     // Compact tiled state is opaque to autograd: 3/5 FP32 backward factors.
     m.attr("cc_tiled_state_version") = 2;
+    m.def("field_smoothing_supported", &field_smoothing_supported);
+    m.def("smooth_field", &smooth_field_cuda, py::arg("input"), py::arg("kernels"), py::arg("output"), py::arg("transpose") = false);
+
     // cross-correlation forward
     m.def("cc_tiled_supported", &cc_tiled_supported, "Check tiled LNCC dtype/window/device support");
     m.def("cc_tiled_forward", &cc_tiled_forward, "Tiled LNCC forward with compact FP32 backward factors");

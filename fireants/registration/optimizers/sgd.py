@@ -182,6 +182,6 @@ class WarpSGD:
             grad.add_(fireants_interpolator.warp_composer(self.warp.data, affine=self.affine_init, v=grad, grid=self.grid, align_corners=True))
         # smooth result if asked for
         if self.smoothing_gaussians is not None:
-            grad = self.smoothing_wrapper(grad, self.smoothing_gaussians, self.padding_smoothing)
+            grad = self.smoothing_wrapper(grad, self.smoothing_gaussians, self.padding_smoothing, out=self.warp.data)
         self.warp.data.copy_(grad)
         pass

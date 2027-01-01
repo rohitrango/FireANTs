@@ -17,8 +17,14 @@ from fireants.losses.fusedcc import FusedLocalNormalizedCrossCorrelationLoss
 
 def comparison_backend(tiled):
     """Disable capability detection only for the benchmark's legacy reference."""
+    # A Mock records every image/graph argument across optimizer iterations.
     return nullcontext() if tiled else patch.object(
-        ffo, 'cc_tiled_supported', return_value=False, create=True)
+        ffo, 'cc_tiled_supported', new=lambda *args, **kwargs: False, create=True)
+
+
+def selected_backend(p, k, both, ants):
+    supported = getattr(ffo, 'cc_tiled_supported', None)
+    return 'tiled' if supported and supported(p, k, both, ants) else 'legacy'
 
 
 def evaluate(p, t, tiled, kind, k, ants, both):
@@ -38,6 +44,7 @@ def measure(p, t, tiled, kind, k, ants, both, warmup, repeats):
             3, kernel_size=k, kernel_type=kind, use_ants_gradient=ants)
         p = p.detach().clone().requires_grad_()
         t = t.detach().clone().requires_grad_(both)
+        backend = selected_backend(p, k, both, ants)
         for _ in range(warmup):
             p.grad = t.grad = None
             value = loss(p, t)
@@ -65,8 +72,9 @@ def measure(p, t, tiled, kind, k, ants, both, warmup, repeats):
                                 peak_increment_bytes=torch.cuda.max_memory_allocated()-base))
             del value
         p.grad = t.grad = None
-        return {key: {'median': statistics.median(s[key] for s in samples),
-                      'max': max(s[key] for s in samples)} for key in samples[0]}
+        return dict(backend=backend, **{
+            key: {'median': statistics.median(s[key] for s in samples),
+                  'max': max(s[key] for s in samples)} for key in samples[0]})
 
 
 def gradient_metrics(a, b):

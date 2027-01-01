@@ -47,7 +47,7 @@ class FusedNCCTiled(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, pred, target, weights, nr, dr, reduction, ants_gradient):
-        reduction = reduction_table[reduction]
+        reduction = reduction_table[reduction.lower()]
         out, stats = ffo.cc_tiled_forward(
             pred, target, weights, reduction, nr, dr,
             pred.requires_grad and target.requires_grad, ants_gradient)

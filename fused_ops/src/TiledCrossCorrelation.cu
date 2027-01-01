@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Rohit Jena. All rights reserved.
 // Distributed under the FireANTs License version 1.0; see LICENSE.
+#include <array>
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -13,6 +14,21 @@ template<typename T> __device__ inline float rounded(float v) {
     return static_cast<float>(static_cast<T>(v));
 }
 
+template<typename T>
+__device__ inline void add_moments(float* sums, float a, float b, float w) {
+    sums[0] += w*a; sums[1] += w*b;
+    sums[2] += w*rounded<T>(a*a);
+    sums[3] += w*rounded<T>(b*b);
+    sums[4] += w*rounded<T>(a*b);
+}
+
+// Keep launch dimensions and reduction-buffer sizing on the same tile geometry.
+std::array<int64_t,3> tile_grid(const torch::Tensor& input) {
+    return {input.size(0)*input.size(1)*((input.size(-1)+TX-1)/TX),
+            (input.size(-2)+TY-1)/TY,
+            input.dim()==5 ? (input.size(-3)+TZ-1)/TZ : 1};
+}
+
 // Preserve the existing five-statistic representation and regularization. The
 // large unfiltered moment volumes and cuDNN convolution workspaces disappear;
 // backward builds/filter its coefficients entirely inside a shared-memory tile.
@@ -24,7 +40,6 @@ __global__ void tiled_forward(const T* p, const T* t, const float* weights,
     constexpr int SX = TX + 2*R, SY = TY + 2*R, SZ = Dim == 3 ? Z + 2*R : 1;
     constexpr int RAW = SZ*SY*SX;
     constexpr int FIRST = Dim == 3 ? 5*Z*SY*SX : 0;
-    constexpr int SECOND = 5*Z*TY*SX;
     extern __shared__ float memory[];
     float* ip = memory;
     float* it = ip + RAW;
@@ -37,7 +52,6 @@ __global__ void tiled_forward(const T* p, const T* t, const float* weights,
     const int64_t x0 = (blockIdx.x % tiles_x)*TX;
     const int64_t y0 = static_cast<int64_t>(blockIdx.y)*TY;
     const int64_t z0 = static_cast<int64_t>(blockIdx.z)*Z;
-    const int64_t spatial = D*H*W;
     for (int j = tid; j < RAW; j += nt) {
         const int sx = j % SX, sy = j/SX % SY, sz = j/(SX*SY);
         const int64_t x = x0+sx-R, y = y0+sy-R, z = Dim == 3 ? z0+sz-R : 0;
@@ -55,11 +69,7 @@ __global__ void tiled_forward(const T* p, const T* t, const float* weights,
             #pragma unroll
             for (int k = 0; k < K; ++k) {
                 const int source = ((z+k)*SY+y)*SX+x;
-                const float a=ip[source], b=it[source], w=weights[k];
-                sums[0] += w*a; sums[1] += w*b;
-                sums[2] += w*rounded<T>(a*a);
-                sums[3] += w*rounded<T>(b*b);
-                sums[4] += w*rounded<T>(a*b);
+                add_moments<T>(sums,ip[source],it[source],weights[k]);
             }
             #pragma unroll
             for (int q=0; q<5; ++q) first[q*Z*SY*SX+j] = rounded<T>(sums[q]);
@@ -77,11 +87,7 @@ __global__ void tiled_forward(const T* p, const T* t, const float* weights,
                 for (int q=0; q<5; ++q) sums[q] += weights[k]*first[q*Z*SY*SX+source];
             } else {
                 const int source=(y+k)*SX+x;
-                const float a=ip[source], b=it[source], w=weights[k];
-                sums[0]+=w*a; sums[1]+=w*b;
-                sums[2]+=w*rounded<T>(a*a);
-                sums[3]+=w*rounded<T>(b*b);
-                sums[4]+=w*rounded<T>(a*b);
+                add_moments<T>(sums,ip[source],it[source],weights[k]);
             }
         }
         #pragma unroll
@@ -108,7 +114,10 @@ __global__ void tiled_forward(const T* p, const T* t, const float* weights,
         const float a=volume*(sums[4]-sums[0]*sums[1]);
         const float b=fmaxf(volume*(sums[2]-sums[0]*sums[0]),dr);
         const float c=fmaxf(volume*(sums[3]-sums[1]*sums[1]),dr);
-        value=fminf(1.f,fmaxf(-1.f,(a*a+nr)/(b*c+dr)));
+        value=(a*a+nr)/(b*c+dr);
+        // Match the legacy comparison clamp: invalid arithmetic stays NaN.
+        if (value < -1.f) value=-1.f;
+        if (value > 1.f) value=1.f;
         if (reduction==2) output[idx]=static_cast<T>(value);
     }
     if (reduction!=2) {
@@ -262,9 +271,11 @@ template<int Dim, int K, typename T>
 void launch_forward(const torch::Tensor& p, const torch::Tensor& t, const torch::Tensor& w,
                     torch::Tensor& stats, torch::Tensor& out, Reduction reduction, float nr, float dr) {
     const int64_t W=p.size(-1), H=p.size(-2), D=Dim==3 ? p.size(-3) : 1;
-    const dim3 grid(p.size(0)*p.size(1)*((W+TX-1)/TX),(H+TY-1)/TY,(D+(Dim==3 ? TZ : 1)-1)/(Dim==3 ? TZ : 1));
+    const auto tiles=tile_grid(p);
+    const dim3 grid(tiles[0],tiles[1],tiles[2]);
     const size_t shared=shared_bytes(Dim,K,false,false);
-    C10_CUDA_CHECK(cudaFuncSetAttribute(tiled_forward<Dim,K,T>,cudaFuncAttributeMaxDynamicSharedMemorySize,shared));
+    if (shared>at::cuda::getDeviceProperties(p.get_device())->sharedMemPerBlock)
+        C10_CUDA_CHECK(cudaFuncSetAttribute(tiled_forward<Dim,K,T>,cudaFuncAttributeMaxDynamicSharedMemorySize,shared));
     tiled_forward<Dim,K,T><<<grid,TX*TY*(Dim==3 ? TZ : 1),shared,at::cuda::getCurrentCUDAStream()>>>(
         p.data_ptr<T>(),t.data_ptr<T>(),w.data_ptr<float>(),stats.data_ptr<T>(),out.data_ptr<T>(),
         D,H,W,p.numel(),reduction_id(reduction),nr,dr);
@@ -275,9 +286,11 @@ void launch_backward(const torch::Tensor& stats,const torch::Tensor& p,const tor
                      const torch::Tensor& w,const torch::Tensor& go,torch::Tensor& gp,torch::Tensor& gt,
                      Reduction reduction,float dr,bool ants,bool need_p,bool need_t) {
     const int64_t W=p.size(-1), H=p.size(-2), D=Dim==3 ? p.size(-3) : 1;
-    const dim3 grid(p.size(0)*p.size(1)*((W+TX-1)/TX),(H+TY-1)/TY,(D+(Dim==3 ? TZ : 1)-1)/(Dim==3 ? TZ : 1));
+    const auto tiles=tile_grid(p);
+    const dim3 grid(tiles[0],tiles[1],tiles[2]);
     const size_t shared=ants ? 0 : shared_bytes(Dim,K,true,need_p && need_t);
-    if (shared) C10_CUDA_CHECK(cudaFuncSetAttribute(tiled_backward<Dim,K,T>,cudaFuncAttributeMaxDynamicSharedMemorySize,shared));
+    if (shared>at::cuda::getDeviceProperties(p.get_device())->sharedMemPerBlock)
+        C10_CUDA_CHECK(cudaFuncSetAttribute(tiled_backward<Dim,K,T>,cudaFuncAttributeMaxDynamicSharedMemorySize,shared));
     tiled_backward<Dim,K,T><<<grid,TX*TY*(Dim==3 ? TZ : 1),shared,at::cuda::getCurrentCUDAStream()>>>(
         stats.data_ptr<T>(),p.data_ptr<T>(),t.data_ptr<T>(),w.data_ptr<float>(),go.data_ptr<T>(),
         need_p ? gp.data_ptr<T>() : nullptr,need_t ? gt.data_ptr<T>() : nullptr,
@@ -298,9 +311,11 @@ bool cc_tiled_supported(torch::Tensor input,int64_t k,bool both,bool ants) {
         (input.scalar_type()!=at::kFloat && input.scalar_type()!=at::kBFloat16 && input.scalar_type()!=at::kHalf)) return false;
     const auto* props=at::cuda::getDeviceProperties(input.get_device());
     const int dim=input.dim()-2;
-    if ((input.size(-2)+TY-1)/TY>65535 || (dim==3 && (input.size(-3)+TZ-1)/TZ>65535)) return false;
+    const auto grid=tile_grid(input);
+    for (int axis=0; axis<3; ++axis)
+        if (grid[axis]>props->maxGridSize[axis]) return false;
     const size_t need=std::max(shared_bytes(dim,k,false,both),ants ? size_t(0) : shared_bytes(dim,k,true,both));
-    return need<=props->sharedMemPerBlockOptin;
+    return need<=std::max(props->sharedMemPerBlock,props->sharedMemPerBlockOptin);
 }
 
 std::vector<torch::Tensor> cc_tiled_forward(torch::Tensor p,torch::Tensor t,torch::Tensor w,
@@ -310,8 +325,8 @@ std::vector<torch::Tensor> cc_tiled_forward(torch::Tensor p,torch::Tensor t,torc
     const c10::cuda::CUDAGuard guard(p.device());
     auto stats=torch::empty({5,p.numel()},p.options());
     const int dim=p.dim()-2;
-    const int64_t blocks=p.size(0)*p.size(1)*((p.size(-1)+TX-1)/TX)*((p.size(-2)+TY-1)/TY)*
-        (dim==3 ? (p.size(-3)+TZ-1)/TZ : 1);
+    const auto grid=tile_grid(p);
+    const int64_t blocks=grid[0]*grid[1]*grid[2];
     auto out=reduction==Reduction::NONE ? torch::empty_like(p) : torch::empty({blocks},p.options());
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf,at::kBFloat16,p.scalar_type(),"cc_tiled_forward",[&] {
         if (dim==3) { constexpr int Dim=3; DISPATCH_K(launch_forward,p,t,w,stats,out,reduction,nr,dr) }

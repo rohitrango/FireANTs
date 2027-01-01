@@ -27,6 +27,7 @@ from fireants.io.image import BatchedImages, FakeBatchedImages
 from fireants.registration.abstract import AbstractRegistration
 from fireants.registration.deformation.svf import StationaryVelocity
 from fireants.registration.deformation.compositive import CompositiveWarp
+from fireants.utils.field_smoothing import smooth_field
 from fireants.losses.cc import gaussian_1d, separable_filtering
 from fireants.utils.imageutils import downsample
 from fireants.utils.warputils import compositive_warp_inverse
@@ -240,7 +241,7 @@ class GreedyRegistration(AbstractRegistration, DeformableMixin):
         # smooth out the warp field if asked to
         if self.smooth_warp_sigma > 0:
             warp_gaussian = [gaussian_1d(s, truncated=2) for s in (torch.zeros(self.dims, device=fixed_arrays.device, dtype=self.dtype) + self.smooth_warp_sigma)]
-            warp_field = separable_filtering(warp_field.permute(*self.warp.permute_vtoimg), warp_gaussian).permute(*self.warp.permute_imgtov)
+            warp_field = smooth_field(warp_field, warp_gaussian)
 
         # move these coordinates, and return them
         return {
@@ -332,7 +333,7 @@ class GreedyRegistration(AbstractRegistration, DeformableMixin):
                 warp_field = self.warp.get_warp()  # [N, HWD, 3]
                 # smooth out the warp field if asked to
                 if self.smooth_warp_sigma > 0:
-                    warp_field = separable_filtering(warp_field.permute(*self.warp.permute_vtoimg), warp_gaussian).permute(*self.warp.permute_imgtov)
+                    warp_field = smooth_field(warp_field, warp_gaussian)
                 # move the image
                 moved_image = fireants_interpolator(moving_image_blur, affine=affine_map_init, grid=warp_field, mode='bilinear', align_corners=True, is_displacement=True)
                 loss = self.loss_fn(moved_image, fixed_image_down)

@@ -15,6 +15,8 @@
 
 ''' class for SGD for compositive warps '''
 import torch
+import math
+from numbers import Real
 from torch.nn import functional as F
 # from fireants.utils.imageutils import compute_inverse_warp_displacement
 from fireants.utils.imageutils import jacobian as jacobian_fn
@@ -26,6 +28,7 @@ import logging
 logger = logging.getLogger(__name__)
 from fireants.registration.distributed import parallel_state
 from typing import Optional
+from fireants.utils.globals import MIN_IMG_SIZE
 
 import os
 import logging
@@ -112,6 +115,14 @@ def _get_smoothing_wrapper(optimizer):
             return tensor
         return smoothing_wrapper_dist
 
+def validate_adam_moment_scale(value, scales=None):
+    """Validate the optimizer option, and its registration schedule if known."""
+    if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value) or value <= 0:
+        raise ValueError("adam_moment_scale must be a finite positive number")
+    if scales is not None and value != 1 and value not in scales:
+        raise ValueError(f"adam_moment_scale must be 1 or a value from scales; got {value} for {scales}")
+
+
 class WarpAdam:
     ''' at the moment we only support a single warp function 
     also supports multi-scale (by simply interpolating to the target size)
@@ -130,7 +141,9 @@ class WarpAdam:
                  # distributed params
                  rank: int = 0, 
                  dim_to_shard: int = 0,
-                 dtype: torch.dtype = torch.float32):
+                 dtype: torch.dtype = torch.float32,
+                 adam_moment_scale: float = 1,
+                 reference_size=None):
         # init
         self.dtype = dtype
         if beta1 < 0.0 or beta1 >= 1.0:
@@ -142,6 +155,14 @@ class WarpAdam:
         if lr < 0.0:
             raise ValueError("Invalid lr value: {}".format(lr))
         self.n_dims = len(warp.shape) - 2
+        validate_adam_moment_scale(adam_moment_scale)
+        self.adam_moment_scale = adam_moment_scale
+        self.reference_size = tuple(reference_size if reference_size is not None else warp.shape[1:-1])
+        if len(self.reference_size) != self.n_dims or any(s < 1 for s in self.reference_size):
+            raise ValueError("reference_size must match the positive spatial dimensions of the field")
+        if adam_moment_scale != 1 and parallel_state.is_initialized():
+            if len(parallel_state.get_parallel_state().get_current_gp_group()) > 1:
+                raise NotImplementedError("capped Adam moments require an unsharded spatial field")
         # get half resolutions
         self.half_resolution = 1.0/(max(warp.shape[1:-1]) - 1)
         self.warp = warp
@@ -162,8 +183,14 @@ class WarpAdam:
         self.adam_update_kernel = adam_update_fused if self.device.type == 'cuda' else adam_update_fused_baseline
         self.offload = offload
         # warp grad params
-        self.exp_avg = torch.zeros_like(warp, device=self.device if not self.offload else 'cpu')
-        self.exp_avg_sq = torch.zeros_like(warp, device=self.device if not self.offload else 'cpu')
+        state_device = self.device if not self.offload else 'cpu'
+        if self.adam_moment_scale == 1:
+            self.exp_avg = torch.zeros_like(warp, device=state_device)
+            self.exp_avg_sq = torch.zeros_like(warp, device=state_device)
+        else:
+            moment_shape = (warp.shape[0], *self._moment_size(warp.shape[1:-1]), self.n_dims)
+            self.exp_avg = torch.zeros(moment_shape, dtype=warp.dtype, device=state_device)
+            self.exp_avg_sq = torch.zeros_like(self.exp_avg)
         self.permute_imgtov = (0, *range(2, self.n_dims+2), 1)  # [N, HWD, dims] -> [N, HWD, dims] -> [N, dims, HWD]
         self.permute_vtoimg = (0, self.n_dims+1, *range(1, self.n_dims+1))  # [N, dims, HWD] -> [N, HWD, dims]
         # set grid
@@ -190,6 +217,26 @@ class WarpAdam:
         # get wrapper around smoothing for distributed / not distributed
         self.smoothing_wrapper = _get_smoothing_wrapper(self)
     
+    def _moment_size(self, size):
+        if self.adam_moment_scale == 1:
+            return tuple(size)
+        return tuple(min(current, max(int(full / self.adam_moment_scale), MIN_IMG_SIZE))
+                     for current, full in zip(size, self.reference_size))
+
+    def _resample_field(self, field, size, out=None):
+        """Linear field resampling, optionally directly into an existing buffer.
+
+        The native out operator accepts the channels-last image memory format,
+        avoiding a full-resolution intermediate when projecting the update.
+        """
+        if out is None:
+            out = torch.empty((field.shape[0], *size, self.n_dims), dtype=field.dtype, device=field.device)
+        operator = (torch.ops.aten.upsample_bilinear2d.out if self.n_dims == 2
+                    else torch.ops.aten.upsample_trilinear3d.out)
+        operator(field.permute(*self.permute_vtoimg), list(size), True,
+                 out=out.permute(*self.permute_vtoimg))
+        return out
+
     def cleanup(self):
         # manually clean up
         del self.exp_avg
@@ -198,11 +245,13 @@ class WarpAdam:
     
     def set_data_and_size(self, warp, size, grid_copy=None):
         ''' change the optimization variables sizes '''
+        field_size_changed = tuple(self.warp.shape[1:-1]) != tuple(size)
         self.warp = warp
+        moment_size = self._moment_size(size)
         mode = 'bilinear' if self.n_dims == 2 else 'trilinear'
 
         # check size to upsample if not already in correct size
-        if any([s != size[i] for i, s in enumerate(self.exp_avg.shape[1:-1])]):
+        if tuple(self.exp_avg.shape[1:-1]) != moment_size:
             if self.offload:
                 self.exp_avg = self.exp_avg.to(self.device)
                 self.exp_avg_sq = self.exp_avg_sq.to(self.device)
@@ -210,19 +259,24 @@ class WarpAdam:
             # if resetting, we dont need to interpolate at all
             if self.reset:
                 logger.info("Resetting optimizer")
-                warp_size = [self.batch_size, *size, self.n_dims]
+                warp_size = [self.batch_size, *moment_size, self.n_dims]
                 self.exp_avg = torch.zeros(warp_size, dtype=self.exp_avg.dtype, device=self.device if not self.offload else 'cpu')
                 self.exp_avg_sq = torch.zeros(warp_size, dtype=self.exp_avg_sq.dtype, device=self.device if not self.offload else 'cpu')
             else:
-                self.exp_avg = F.interpolate(self.exp_avg.detach().permute(*self.permute_vtoimg), size=size, mode=mode, align_corners=True, 
+                self.exp_avg = F.interpolate(self.exp_avg.detach().permute(*self.permute_vtoimg), size=moment_size, mode=mode, align_corners=True,
                                     ).permute(*self.permute_imgtov)
-                self.exp_avg_sq = F.interpolate(self.exp_avg_sq.detach().permute(*self.permute_vtoimg), size=size, mode=mode, align_corners=True, 
+                self.exp_avg_sq = F.interpolate(self.exp_avg_sq.detach().permute(*self.permute_vtoimg), size=moment_size, mode=mode, align_corners=True,
                                     ).permute(*self.permute_imgtov)
             
             # offload it back to CPU
             if self.offload:
                 self.exp_avg = self.exp_avg.to('cpu')
                 self.exp_avg_sq = self.exp_avg_sq.to('cpu')
+
+        elif self.reset and field_size_changed:
+            # A new optimization level can share the capped state shape.
+            self.exp_avg.zero_()
+            self.exp_avg_sq.zero_()
 
         self.half_resolution = 1.0/(max(warp.shape[1:-1]) - 1)
         if self.reset_step:
@@ -276,14 +330,19 @@ class WarpAdam:
             self.exp_avg = self.exp_avg.to(self.device)
             self.exp_avg_sq = self.exp_avg_sq.to(self.device)
 
-        self.exp_avg.mul_(self.beta1).add_(grad, alpha=1-self.beta1)
-        self.exp_avg_sq.mul_(self.beta2).addcmul_(grad, grad.conj(), value=1-self.beta2)
+        moment_grad = (grad if tuple(grad.shape[1:-1]) == tuple(self.exp_avg.shape[1:-1])
+                       else self._resample_field(grad, self.exp_avg.shape[1:-1]))
+        self.exp_avg.mul_(self.beta1).add_(moment_grad, alpha=1-self.beta1)
+        self.exp_avg_sq.mul_(self.beta2).addcmul_(moment_grad, moment_grad.conj(), value=1-self.beta2)
         # bias correction
         beta_correction1 = 1 - self.beta1 ** self.step_t
         beta_correction2 = 1 - self.beta2 ** self.step_t
 
         # adam_update_fused(grad, self.exp_avg, self.exp_avg_sq, beta_correction1, beta_correction2, self.eps)
-        self.adam_update_kernel(grad, self.exp_avg, self.exp_avg_sq, beta_correction1, beta_correction2, self.eps)
+        self.adam_update_kernel(moment_grad, self.exp_avg, self.exp_avg_sq, beta_correction1, beta_correction2, self.eps)
+        if moment_grad is not grad:
+            self._resample_field(moment_grad, grad.shape[1:-1], out=grad)
+        del moment_grad
 
         # we offload this to CPU
         if self.offload:

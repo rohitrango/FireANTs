@@ -32,7 +32,7 @@ Every paired Dice result was identical in these runs. Peak allocated memory is r
 
 ## Correctness coverage
 
-400 focused and existing regression tests passed: windows 3/5/7/9, 2D/3D, rectangular/Gaussian, filtered/ANTs, one/either/both input gradients, mean/sum/none, nonuniform upstream gradients, masks and mask gradients, FP32/BF16/FP16, nondefault Gaussian sigma, noncontiguous inputs, multiscale windows, CUDA streams, and fallback for larger windows, FP64, and older extensions. The existing 2D/3D fusedcc correctness and masked greedy registration tests also passed.
+412 focused and existing regression tests passed: windows 3/5/7/9, 2D/3D, rectangular/Gaussian, filtered/ANTs, one/either/both input gradients, mean/sum/none, nonuniform upstream gradients, masks and mask gradients, FP32/BF16/FP16, nondefault Gaussian sigma, noncontiguous inputs, multiscale windows, CUDA streams, and fallback for larger windows, FP64, and older extensions. Automatic dispatch is also checked for every small window and the larger-window fallback. The existing 2D/3D fusedcc correctness and masked greedy registration tests also passed.
 
 Native OASIS accuracy above covers FP32 at window 7. Reduced-precision correctness is checked against the existing path on synthetic inputs; this does not establish stability of BF16/FP16 LNCC in low-variance MRI regions. The existing backward formula and ANTs approximation are preserved.
 

@@ -708,7 +708,6 @@ class FusedLocalNormalizedCrossCorrelationLoss(nn.Module):
         # masked params
         masked: bool = False,
         mask_mode: str = DEFAULT_MASK_MODE,
-        use_tiled: bool = True,
     ) -> None:
         """
         Args:
@@ -721,9 +720,6 @@ class FusedLocalNormalizedCrossCorrelationLoss(nn.Module):
                 - ``"sum"``: the output will be summed.
             smooth_nr: a small constant added to the numerator to avoid nan.
             smooth_dr: a small constant added to the denominator to avoid nan.
-            use_tiled: use shared-memory tiled CUDA filtering for windows 3, 5, 7, 9.
-                Defaults to True. Larger windows and unsupported devices/dtypes use
-                the existing implementation. Set False to force that implementation.
         """
         super().__init__()
         self.ndim = spatial_dims
@@ -748,7 +744,6 @@ class FusedLocalNormalizedCrossCorrelationLoss(nn.Module):
         self.smooth_dr = float(smooth_dr) * kernel_vol
         self.use_ants_gradient = use_ants_gradient
         self.use_separable = use_separable
-        self.use_tiled = use_tiled
         self._tiled_weights = {}
 
         # masked params
@@ -812,7 +807,7 @@ class FusedLocalNormalizedCrossCorrelationLoss(nn.Module):
 
         pred, target = pred.contiguous(), target.contiguous()
 
-        if (self.use_tiled and hasattr(ffo, 'cc_tiled_supported')
+        if (hasattr(ffo, 'cc_tiled_supported')
                 and ffo.cc_tiled_supported(pred, self.kernel_size,
                                            pred.requires_grad and target.requires_grad,
                                            self.use_ants_gradient)):

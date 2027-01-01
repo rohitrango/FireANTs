@@ -25,6 +25,7 @@ from fireants.utils.globals import MIN_IMG_SIZE
 from fireants.registration.abstract import AbstractRegistration
 from fireants.registration.deformation.compositive import CompositiveWarp
 from fireants.registration.deformation.svf import StationaryVelocity
+from fireants.utils.field_smoothing import smooth_field
 from fireants.losses.cc import gaussian_1d, separable_filtering
 from fireants.utils.imageutils import downsample
 from fireants.utils.util import compose_warp
@@ -204,8 +205,8 @@ class SyNRegistration(AbstractRegistration, DeformableMixin):
         # # smooth them out
         if self.smooth_warp_sigma > 0:
             warp_gaussian = [gaussian_1d(s, truncated=2) for s in (torch.zeros(self.dims, device=fixed_arrays.device, dtype=self.dtype) + self.smooth_warp_sigma)]
-            fwd_warp_field = separable_filtering(fwd_warp_field.permute(*self.fwd_warp.permute_vtoimg), warp_gaussian).permute(*self.fwd_warp.permute_imgtov)
-            rev_inv_warp_field = separable_filtering(rev_inv_warp_field.permute(*self.rev_warp.permute_vtoimg), warp_gaussian).permute(*self.rev_warp.permute_imgtov)
+            fwd_warp_field = smooth_field(fwd_warp_field, warp_gaussian)
+            rev_inv_warp_field = smooth_field(rev_inv_warp_field, warp_gaussian)
         # # compose the two warp fields
         composed_warp = compose_warp(fwd_warp_field, rev_inv_warp_field)
         return {
@@ -300,8 +301,8 @@ class SyNRegistration(AbstractRegistration, DeformableMixin):
                 rev_warp_field = self.rev_warp.get_warp()
                 # smooth if required
                 if self.smooth_warp_sigma > 0:
-                    fwd_warp_field = separable_filtering(fwd_warp_field.permute(*self.fwd_warp.permute_vtoimg), warp_gaussian).permute(*self.fwd_warp.permute_imgtov)
-                    rev_warp_field = separable_filtering(rev_warp_field.permute(*self.rev_warp.permute_vtoimg), warp_gaussian).permute(*self.rev_warp.permute_imgtov)
+                    fwd_warp_field = smooth_field(fwd_warp_field, warp_gaussian)
+                    rev_warp_field = smooth_field(rev_warp_field, warp_gaussian)
                 # moved and fixed coords
                 # warp the "moving image" to moved_image_warp and fixed to "fixed image warp"
                 moved_image_warp = fireants_interpolator(moving_image_blur, affine=affine_map_init, grid=fwd_warp_field.contiguous(), mode='bilinear', align_corners=True, is_displacement=True)

@@ -70,3 +70,6 @@ The benchmark evaluates all validation pairs, rectangular/Gaussian CC and
 ANTs/filtered gradients at window 15. It records Dice, synchronized optimization
 time, optimization-only peak allocated memory and actual moment storage/shape.
 Segmentation labels remain on CPU until optimization peak memory is recorded.
+
+See [the all-19-pair OASIS results](adam_moment_scale_oasis.md) for
+measured Dice, optimization-only memory, timing, and the accuracy tradeoff.

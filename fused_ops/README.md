@@ -204,3 +204,32 @@ optimization, and captures peak allocation before evaluation.
 This implementation supersedes PR #123. Current default/untiled comparisons and
 test status are in the [validation report](arbitrary_tiled_fusedcc_results.md).
 The earlier [small-window results](tiled_fusedcc_results.md) are retained as history.
+
+### Fused Gaussian field smoothing
+
+Warp and gradient smoothing automatically use a fused CUDA tile kernel for
+supported channels-last vector fields. Both Greedy and SyN forward smoothing
+use the same helper, as do gradient hooks and single-device SGD/Adam updates.
+The optimizer writes the smoothed composed update directly into the existing
+warp storage; input and output storage must be distinct. Distributed optimizer
+smoothing retains its existing halo-aware convolution path.
+
+The helper supports 2D/3D, FP32/BF16/FP16, strided inputs and dense strided output,
+and per-axis odd kernels through width 63 when shared-memory/device limits permit.
+Other configurations and older extensions keep the convolution fallback. It
+preserves zero padding, axis order and intermediate dtype rounding. Autograd
+saves only the kernel vectors; backward applies reversed taps in reverse axis
+order, and higher derivatives are supported. No full-volume filtering scratch or
+layout-copy buffers are allocated by the CUDA kernel.
+
+```python
+from fireants.utils.field_smoothing import smooth_field
+
+smoothed = smooth_field(field, kernels)  # [B, H, W, (D), C], supports autograd
+# In no-grad updates, out may reuse an existing distinct dense field buffer.
+smooth_field(composed_update, kernels, out=warp)
+```
+
+See [the OASIS smoothing comparison](gaussian_smoothing_results.md) for baseline
+and fused-smoothing optimization timing, peak allocation, and Dice across untiled,
+previous tiled, and compact tiled CC. All optimization measurements exclude evaluation.

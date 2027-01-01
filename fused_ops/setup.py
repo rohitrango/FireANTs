@@ -22,7 +22,7 @@ include_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'include'
 
 setup(
     name='fireants_fused_ops',
-    version='1.0.0',
+    version='1.3.0',
     description='Fused CUDA operations for FireANTs',
     author='Rohit Jena',
     ext_modules=[

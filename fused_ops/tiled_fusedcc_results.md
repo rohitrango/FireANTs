@@ -1,5 +1,7 @@
 # Tiled fusedcc validation
 
+Historical measurements for superseded PR #123. See the [current default/untiled report](arbitrary_tiled_fusedcc_results.md) for the replacement implementation.
+
 Tested on NVIDIA RTX 6000 Ada, PyTorch 2.11.0+cu128, with the rebuilt CUDA extension. FP32 images/losses/fields; TF32 disabled. These are measurements on this workstation, not hardware-independent guarantees.
 
 ## Native-volume loss benchmark

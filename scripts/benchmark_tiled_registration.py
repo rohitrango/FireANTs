@@ -16,9 +16,8 @@ import torch
 from torch.nn import functional as F
 
 from fireants.io.image import Image, BatchedImages
-from fireants.losses.fusedcc import FusedLocalNormalizedCrossCorrelationLoss
 from fireants.registration.greedy import GreedyRegistration
-from scripts.benchmark_tiled_fusedcc import comparison_backend, selected_backend
+from scripts.benchmark_tiled_fusedcc import make_loss, selected_backend
 
 
 def dice(fixed, moved):
@@ -59,7 +58,8 @@ def main():
                     benchmark_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                     implementation_sha256=hashlib.sha256(b''.join(
                         (source_root/path).read_bytes() for path in (
-                            'fireants/losses/fusedcc.py', 'fused_ops/src/TiledCrossCorrelation.cu',
+                            'fireants/losses/fusedcc.py', 'fireants/losses/untiled_fusedcc.py',
+                            'fireants/registration/abstract.py', 'fused_ops/src/TiledCrossCorrelation.cu',
                             'scripts/benchmark_tiled_fusedcc.py'))).hexdigest())
     metadata_path = args.output.with_suffix('.metadata.json')
     if metadata_path.exists():
@@ -78,10 +78,9 @@ def main():
                     for scale in (4, 2, 1):
                         p = torch.rand(1, 1, 192//scale, 224//scale, 160//scale, device='cuda', requires_grad=True)
                         t = torch.rand_like(p)
-                        with comparison_backend(tiled):
-                            loss = FusedLocalNormalizedCrossCorrelationLoss(3, kernel_size=k, kernel_type=kind,
-                                use_ants_gradient=ants)(p, t)
-                            loss.backward()
+                        loss = make_loss(tiled, 3, kernel_size=k, kernel_type=kind,
+                                         use_ants_gradient=ants)(p, t)
+                        loss.backward()
                         del p, t, loss
     for index, pair in enumerate(pairs):
         if index % args.parts != args.part:
@@ -100,23 +99,25 @@ def main():
                             continue
                         gc.collect()
                         torch.manual_seed(17)
-                        loss = FusedLocalNormalizedCrossCorrelationLoss(3, kernel_size=k, kernel_type=kind,
-                            use_ants_gradient=ants)
+                        method = 'fusedcc' if tiled else 'untiled_fusedcc'
                         registration = GreedyRegistration([4, 2, 1], [200, 100, 50],
-                            images['fixed'], images['moving'], loss_type='custom', custom_loss=loss,
+                            images['fixed'], images['moving'], loss_type=method,
+                            cc_kernel_size=k, cc_kernel_type=kind,
+                            loss_params={'use_ants_gradient': ants},
                             optimizer='Adam', optimizer_lr=.25,
                             optimizer_params=dict(beta1=.1, beta2=.99, scaledown=True, compose_n=1),
                             smooth_grad_sigma=1., smooth_warp_sigma=.25, progress_bar=False,
                             blur=True, max_tolerance_iters=201, dtype=torch.float32)
-                        with comparison_backend(tiled):
-                            backend = selected_backend(images['fixed'](), k, False, ants)
-                            torch.cuda.synchronize()
-                            torch.cuda.reset_peak_memory_stats()
-                            start = time.perf_counter()
-                            registration.optimize()
-                            torch.cuda.synchronize()
-                            seconds = time.perf_counter()-start
-                            peak = torch.cuda.max_memory_allocated()
+                        assert registration.loss_fn.kernel_type == kind
+                        assert registration.loss_fn.use_ants_gradient == ants
+                        backend = selected_backend(images['fixed'](), k, False, ants) if tiled else 'untiled_fusedcc'
+                        torch.cuda.synchronize()
+                        torch.cuda.reset_peak_memory_stats()
+                        start = time.perf_counter()
+                        registration.optimize()
+                        torch.cuda.synchronize()
+                        seconds = time.perf_counter()-start
+                        peak = torch.cuda.max_memory_allocated()
                         with torch.no_grad():
                             labels = {key: value.cuda() for key, value in labels_cpu.items()}
                             params = registration.get_warp_parameters(images['fixed'], images['moving'])
@@ -124,12 +125,13 @@ def main():
                             moved = F.grid_sample(labels['moving'], grid, mode='nearest', align_corners=True)
                             score = dice(labels['fixed'], moved)
                         row = dict(uid=uid, pair_index=index, kernel_size=k, kind=kind,
-                                   ants_gradient=ants, tiled=tiled, backend=backend, dice=score,
+                                   ants_gradient=ants, tiled=tiled, method=method,
+                                   backend=backend, dice=score,
                                    optimize_seconds=seconds, peak_allocated_bytes=peak)
                         with args.output.open('a') as stream:
                             stream.write(json.dumps(row, allow_nan=False)+'\n')
                         print(json.dumps(row), flush=True)
-                        del registration, loss, params, grid, moved, labels
+                        del registration, params, grid, moved, labels
         del images, labels_cpu, itk
 
 

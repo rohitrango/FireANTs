@@ -1,52 +1,54 @@
-# Arbitrary odd-window tiled fusedcc
+# Default fusedcc and explicit untiled_fusedcc
 
-Branch: `feat/arbitrary-tiled-fusedcc`, created independently from `origin/main` (`b50bad3`) with the reviewed small-window implementation copied as a baseline. PR #123 remains at `28037d7` and is unchanged.
+This implementation supersedes PR #123. `loss_type="fusedcc"` selects automatic tiled filtering for any positive odd width; `loss_type="untiled_fusedcc"` explicitly selects the original convolution implementation. Masked variants are `masked_fusedcc` and `masked_untiled_fusedcc`. The Python classes are `FusedLocalNormalizedCrossCorrelationLoss` in `fireants.losses.fusedcc` and `UntiledLocalNormalizedCrossCorrelationLoss` in `fireants.losses.untiled_fusedcc`.
 
 ## Implementation
 
-Any positive odd width is accepted at runtime for rectangular and Gaussian windows, including width 1. Existing single-block kernels remain the fast path for 3/5/7/9 when supported. Other windows use weighted separable axis tiles with chunks of up to 32 taps. The shared-memory allocation is bounded at 24.4 KiB per block, independent of width; work grows linearly with window width rather than cubically. Both 2D and 3D, all reductions/masks, either or both input gradients, ANTs and filtered backward, and FP32/BF16/FP16 are supported. Dispatch remains automatic.
+The single-block kernels remain the fast path for widths 3/5/7/9 when supported. Other widths use separable axis tiles with chunks of up to 32 taps and shared memory bounded at 24.4 KiB per block, independent of width. Both rectangular and Gaussian kernels, 2D/3D, FP32/BF16/FP16, masks, all reductions, either/both input gradients, and ANTs/filtered backward are supported. No new mode flag is required. Unsupported extension/device/dtype configurations retain the untiled fallback.
 
-The general forward needs one temporary five-plane volume in addition to five saved statistics. Backward creates coefficients during the first axis pass. A nonretained 3D backward reuses dead statistics after the first pass; a retained graph uses a separate buffer so repeated backward stays valid. Gaussian taps use explicit coordinates of exactly the requested width, preserving sigma and input-dtype rounding. The existing loss/backward formulas and axis order are unchanged.
+The default wrapper shares configuration, masks, and scale handling with the untiled loss. All four original autograd implementations are structurally unchanged, and their original CUDA source is unchanged. The untiled class never queries or launches tiled kernels. Registration honors `cc_kernel_type` for both names, with an explicit `loss_params["kernel_type"]` retaining precedence.
 
-## Native-volume loss benchmark
+The general forward keeps five statistics and one temporary five-plane buffer. The first backward axis creates coefficients; a nonretained 3D backward reuses dead saved statistics after that pass. Retained graphs use a separate buffer so repeated backward remains valid. Gaussian taps use exactly the requested width and preserve sigma and dtype-rounding boundaries.
 
-RTX 6000 Ada, PyTorch 2.11.0+cu128, existing OASIS validation pair, 192 × 224 × 160, FP32, TF32 disabled. Three warmups and ten repetitions, median forward + backward CUDA-event time. Only the prediction requires a gradient in this table. The legacy reference is forced independently by disabling capability detection.
+## Native-volume public-class benchmark
+
+RTX 6000 Ada, PyTorch 2.11.0+cu128, existing OASIS pair, 192 × 224 × 160, FP32, TF32 disabled. Three warmups and ten repetitions; median forward + backward CUDA-event times. The table uses one input gradient. Comparisons directly instantiate the two public classes; no capability patching or mocks are used.
 
 | Window | Rectangular filtered (ms) | Gaussian filtered (ms) | Rectangular ANTs (ms) | Gaussian ANTs (ms) |
 | --- | --- | --- | --- | --- |
-| 11 | 4.845 → 2.651 (1.83×) | 5.153 → 2.675 (1.93×) | 2.935 → 1.217 (2.41×) | 3.223 → 1.190 (2.71×) |
-| 15 | 6.215 → 3.267 (1.90×) | 6.033 → 3.256 (1.85×) | 3.360 → 1.193 (2.82×) | 3.711 → 1.240 (2.99×) |
-| 21 | 7.640 → 4.239 (1.80×) | 7.633 → 4.185 (1.82×) | 4.170 → 1.313 (3.18×) | 4.430 → 1.430 (3.10×) |
-| 31 | 10.800 → 5.890 (1.83×) | 10.427 → 5.770 (1.81×) | 5.891 → 1.852 (3.18×) | 6.596 → 1.794 (3.68×) |
-| 63 | 18.974 → 11.058 (1.72×) | 18.706 → 10.783 (1.73×) | 11.631 → 3.131 (3.71×) | 11.697 → 3.201 (3.65×) |
+| 7 | 4.036 → 1.661 (2.43×) | 4.257 → 1.635 (2.60×) | 2.547 → 0.818 (3.11×) | 2.778 → 0.817 (3.40×) |
+| 11 | 5.041 → 2.660 (1.89×) | 5.039 → 2.660 (1.89×) | 3.039 → 1.193 (2.55×) | 3.313 → 1.191 (2.78×) |
+| 15 | 6.108 → 3.298 (1.85×) | 5.985 → 3.206 (1.87×) | 3.648 → 1.274 (2.86×) | 3.741 → 1.242 (3.01×) |
+| 31 | 10.538 → 5.926 (1.78×) | 10.686 → 5.801 (1.84×) | 6.278 → 1.868 (3.36×) | 6.197 → 1.805 (3.43×) |
+| 63 | 18.907 → 11.063 (1.71×) | 18.361 → 10.805 (1.70×) | 10.695 → 3.100 (3.45×) | 11.608 → 3.042 (3.82×) |
 
-The prediction gradients matched exactly for every measured window and mode. Both input gradients also matched exactly in a separate benchmark at widths 11/15/31/63. Maximum loss difference was 1.79e-07. These are single-workstation measurements.
+Each entry is `untiled_fusedcc → fusedcc`. Prediction gradients matched exactly at every measured width/mode. Both input gradients also matched exactly in a separate public-class benchmark at widths 7/11/15/63. Maximum loss difference was 1.79e-07. These are measurements on this workstation.
 
-| Loss peak above live-input baseline | Legacy | General tiled |
-| --- | ---: | ---: |
-| One input gradient | 264.0 MiB | 264.2 MiB |
-| Both gradients, filtered | 448.5 MiB | 316.5 MiB |
-| Both gradients, ANTs | 264.0 MiB | 264.2 MiB |
+| Loss peak above live-input baseline | untiled_fusedcc | fusedcc, width 7 | fusedcc, general widths 11/15/31/63 |
+| --- | ---: | ---: | ---: |
+| One input gradient | 264.0 MiB | 158.3 MiB | 264.2 MiB |
+| Both gradients, filtered | 448.5 MiB | 184.5 MiB | 316.5 MiB |
+| Both gradients, ANTs | 264.0 MiB | 184.5 MiB | 264.2 MiB |
 
-For these general-window kernels, one-input loss peak is essentially unchanged; the per-line reduction buffer adds about 0.16 MiB. Filtered backward with both image gradients saves about 29.4%. Retaining the autograd graph requires another coefficient buffer. These general-window memory figures differ from PR #123's single-block small-window path.
+The general path saves about 29.4% for filtered backward with both gradients. One-input general-window peak is essentially unchanged; its per-line reduction buffer adds about 0.16 MiB. Retaining a graph requires an extra coefficient buffer.
 
-## OASIS validation, width 15
+## OASIS validation through registration loss_type, width 15
 
-All 19 official validation pairs, both window types and gradient modes, tiled/legacy: 152 registrations. FP32, Adam, scales 4/2/1, iterations 200/100/50, LR 0.25, beta1 0.1, beta2 0.99, gradient smoothing 1.0, warp smoothing 0.25, default regularizers 1e-5 and Gaussian sigma 1.5. Labels remain on CPU during optimization; GPU label copies are created only after the optimization peak is captured and are freed after each evaluation.
+All 19 official validation pairs, both window types and gradient modes, both public loss names: 152 registrations. FP32, Adam, scales 4/2/1, iterations 200/100/50, LR 0.25, beta1 0.1, beta2 0.99, gradient smoothing 1.0, warp smoothing 0.25, regularizers 1e-5, Gaussian sigma 1.5. The benchmark selects the loss through `GreedyRegistration(loss_type=...)`, checks the selected kernel/gradient mode, and records the actual backend. Labels stay on CPU until after the optimization peak is captured, and GPU label copies are freed after each evaluation.
 
-| Window / gradient | Legacy Dice | Tiled Dice | Legacy seconds | Tiled seconds |
+| Window / gradient | untiled_fusedcc Dice | fusedcc Dice | untiled_fusedcc seconds | fusedcc seconds |
 | --- | ---: | ---: | ---: | ---: |
-| rectangular / filtered | 0.793133 | 0.793133 | 1.457 | 1.147 |
-| rectangular / ANTs | 0.794199 | 0.794199 | 1.257 | 0.994 |
-| gaussian / filtered | 0.793360 | 0.793360 | 1.517 | 1.154 |
-| gaussian / ANTs | 0.783757 | 0.783757 | 1.329 | 0.998 |
+| rectangular / filtered | 0.793133 | 0.793133 | 1.442 | 1.139 |
+| rectangular / ANTs | 0.794199 | 0.794199 | 1.247 | 0.987 |
+| gaussian / filtered | 0.793360 | 0.793360 | 1.501 | 1.150 |
+| gaussian / ANTs | 0.783757 | 0.783757 | 1.317 | 0.994 |
 
-Every paired Dice result was identical. End-to-end optimization was about 21–25% faster. Optimization peak allocation was 638.9 MiB for both paths; it excludes evaluation tensors.
+Every paired Dice result was identical and also matches the prior prototype exactly. End-to-end optimization was about 21–25% faster. Peak optimization allocation was 638.9 MiB for both paths, excluding evaluation.
 
-## Test status
+## Tests
 
-All **310 new arbitrary-window tests pass**. They cover widths 1/11/13/15/21/31/33/65/129, a 1025-tap BF16 Gaussian with nondefault sigma, partial/multiple tiles, FP32/BF16/FP16, rectangular/Gaussian, both gradient modes, either/both image gradients, mean/sum/none, masks, NaNs, uppercase reductions, CUDA streams, retained graphs, invalid widths, and large-window FP64 fallback.
+**753 focused and existing regression tests pass**, with no skipped numerical cases in this run. This includes arbitrary widths 1/11/13/15/21/31/33/65/129, a 1025-tap BF16 Gaussian with nondefault sigma, chunk boundaries, partial/multiple tiles, FP32/BF16/FP16, both kernel/gradient types, either/both image gradients, all reductions, masks, NaNs, uppercase reductions, streams, retained graphs, invalid widths, and large-window FP64 fallback.
 
-Existing unit-test files were left unchanged. The combined focused suite has 710 passes and 12 failures in the old assertions that widths 11/13 must use the legacy path. Those assertions describe PR #123's deliberately limited dispatch, whereas this branch deliberately tiles these widths. No numerical or registration comparison failed. Updating those dispatch expectations is required for a green combined suite on this branch.
+The 12 former window-11/13 fallback assertions now verify tiled dispatch and numerical agreement against the explicit untiled class. Numerical tolerances were retained. New routing tests exercise the four named/masked registration paths in 2D/3D with rectangular/Gaussian kernels, prove that untiled never queries or launches tiled kernels, and verify optional-extension fallback and explicit kernel overrides.
 
-The system Compute Sanitizer previously could not instrument this Python/CUDA environment; no sanitizer validation is claimed. Reduced-precision LNCC retains the existing numerical limitations in low-variance images; native OASIS accuracy above covers FP32.
+The system Compute Sanitizer previously could not instrument this Python/CUDA environment, so no sanitizer validation is claimed. Reduced-precision LNCC retains its existing low-variance numerical limitations; native OASIS accuracy above covers FP32.

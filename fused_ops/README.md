@@ -145,6 +145,24 @@ value = loss(prediction, target)
 value.backward()
 ```
 
+The registration names are explicit:
+
+```python
+# Default: automatically selected tiled kernels.
+registration = GreedyRegistration(..., loss_type="fusedcc", cc_kernel_size=21,
+                                  cc_kernel_type="gaussian")
+# Original convolution implementation, explicitly selected.
+registration = GreedyRegistration(..., loss_type="untiled_fusedcc", cc_kernel_size=21,
+                                  cc_kernel_type="gaussian")
+```
+
+The corresponding masked names are `masked_fusedcc` and `masked_untiled_fusedcc`.
+For direct use, import `FusedLocalNormalizedCrossCorrelationLoss` from
+`fireants.losses.fusedcc`, or `UntiledLocalNormalizedCrossCorrelationLoss` from
+`fireants.losses.untiled_fusedcc`. Both accept the same configuration. Registration
+honors `cc_kernel_type` for either name; an explicit `loss_params['kernel_type']`
+continues to take precedence.
+
 Both paths support 2D/3D, FP32/BF16/FP16 inputs, gradients for either or both images,
 all reductions, masked losses, the existing ANTs approximation (`True`), and
 filtered backward (`False`). Backend selection is automatic; there is no separate
@@ -179,6 +197,6 @@ Benchmarks record the actual selected backend. The registration benchmark
 validates saved metadata before resuming, keeps segmentation labels on CPU during
 optimization, and captures peak allocation before evaluation.
 
-This work is on a separate branch from PR #123. The earlier small-window
-[validation results](tiled_fusedcc_results.md) describe PR #123; new arbitrary-window
-[measurements and test status](arbitrary_tiled_fusedcc_results.md) are reported separately.
+This implementation supersedes PR #123. Current default/untiled comparisons and
+test status are in the [validation report](arbitrary_tiled_fusedcc_results.md).
+The earlier [small-window results](tiled_fusedcc_results.md) are retained as history.

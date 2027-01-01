@@ -1,5 +1,4 @@
 """Tiled kernels must preserve fusedcc semantics, including its ANTs gradient."""
-from contextlib import nullcontext
 from unittest.mock import patch
 
 import pytest
@@ -7,6 +6,7 @@ import torch
 
 ffo = pytest.importorskip('fireants_fused_ops')
 from fireants.losses.fusedcc import FusedLocalNormalizedCrossCorrelationLoss
+from fireants.losses.untiled_fusedcc import UntiledLocalNormalizedCrossCorrelationLoss
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or not hasattr(ffo, 'cc_tiled_forward'),
@@ -32,10 +32,8 @@ def pair(dim, dtype=torch.float32, shape=None):
 def run(p, t, dim, tiled, gradients='both', upstream=None, **options):
     p = p.detach().clone().requires_grad_(gradients != 'target')
     t = t.detach().clone().requires_grad_(gradients != 'pred')
-    loss = FusedLocalNormalizedCrossCorrelationLoss(dim, **options)
-    # Exercise the old reference without adding a user-facing backend mode.
-    with nullcontext() if tiled else patch.object(ffo, 'cc_tiled_supported', return_value=False, create=True):
-        value = loss(p, t)
+    loss_class = FusedLocalNormalizedCrossCorrelationLoss if tiled else UntiledLocalNormalizedCrossCorrelationLoss
+    value = loss_class(dim, **options)(p, t)
     if upstream is None:
         upstream = torch.full_like(value, -.37)
     value.backward(upstream)
@@ -102,13 +100,12 @@ def test_masked_loss_and_mask_gradients(dim, ants, kind, mask_mode):
 @pytest.mark.parametrize('dim', [2, 3])
 @pytest.mark.parametrize('kind', ['rectangular', 'gaussian'])
 @pytest.mark.parametrize('k', [11, 13])
-def test_large_windows_use_existing_path(monkeypatch, dim, kind, k):
+def test_large_windows_use_tiled_path(dim, kind, k):
     p, t = pair(dim)
-    assert not ffo.cc_tiled_supported(p, k, True, False)
-    def forbidden(*args):
-        raise AssertionError('large window reached tiled kernel')
-    monkeypatch.setattr(ffo, 'cc_tiled_forward', forbidden)
-    compare(p, t, dim, kernel_size=k, kernel_type=kind, use_ants_gradient=False)
+    assert ffo.cc_tiled_supported(p, k, True, False)
+    with patch.object(ffo, 'cc_tiled_forward', wraps=ffo.cc_tiled_forward) as tiled:
+        compare(p, t, dim, kernel_size=k, kernel_type=kind, use_ants_gradient=False)
+    assert tiled.call_count == 1
 
 
 @pytest.mark.parametrize('dim', [2, 3])
@@ -149,15 +146,14 @@ def test_noncontiguous_inputs_and_multiscale_windows(dim):
     p, t = pair(dim)
     p, t = p.transpose(-1, -2), t.transpose(-1, -2)
     compare(p, t, dim, kernel_size=5, use_ants_gradient=False)
-    old = FusedLocalNormalizedCrossCorrelationLoss(dim, kernel_size=[9, 7, 3, 11])
+    old = UntiledLocalNormalizedCrossCorrelationLoss(dim, kernel_size=[9, 7, 3, 11])
     new = FusedLocalNormalizedCrossCorrelationLoss(dim, kernel_size=[9, 7, 3, 11])
     for loss in (old, new):
         loss.set_scales([8, 4, 2, 1])
     for scale in (8, 4, 2, 1):
         for loss in (old, new):
             loss.set_current_scale_and_iterations(scale, 2)
-        with patch.object(ffo, 'cc_tiled_supported', return_value=False):
-            reference = old(p, t)
+        reference = old(p, t)
         torch.testing.assert_close(new(p, t), reference, rtol=5e-5, atol=2e-6)
 
 
@@ -200,4 +196,4 @@ def test_backend_is_selected_automatically(dim, k):
     p, t = pair(dim)
     with patch.object(ffo, 'cc_tiled_forward', wraps=ffo.cc_tiled_forward) as tiled:
         FusedLocalNormalizedCrossCorrelationLoss(dim, kernel_size=k)(p, t)
-    assert tiled.call_count == int(k < 11)
+    assert tiled.call_count == int(ffo.cc_tiled_supported(p, k, False, True))

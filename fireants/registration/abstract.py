@@ -147,15 +147,19 @@ class AbstractRegistration(ABC):
         elif loss_type == 'cc':
             self.loss_fn = LocalNormalizedCrossCorrelationLoss(kernel_type=cc_kernel_type, spatial_dims=self.dims,
                                                                kernel_size=cc_kernel_size, reduction=reduction, **loss_params)
-        elif loss_type == 'fusedcc':
+        elif loss_type in ('fusedcc', 'untiled_fusedcc'):
+            cc_params = {'kernel_type': cc_kernel_type, **loss_params}
             try:
-                from fireants.losses.fusedcc import FusedLocalNormalizedCrossCorrelationLoss
-                self.loss_fn = FusedLocalNormalizedCrossCorrelationLoss(spatial_dims=self.dims,
-                                                        kernel_size=cc_kernel_size, reduction=reduction, **loss_params)
+                if loss_type == 'fusedcc':
+                    from fireants.losses.fusedcc import FusedLocalNormalizedCrossCorrelationLoss as FusedCCLoss
+                else:
+                    from fireants.losses.untiled_fusedcc import UntiledLocalNormalizedCrossCorrelationLoss as FusedCCLoss
+                self.loss_fn = FusedCCLoss(spatial_dims=self.dims, kernel_size=cc_kernel_size,
+                                           reduction=reduction, **cc_params)
             except ImportError:
                 logger.warning("fireants_fused_ops not available, falling back to non-fused LocalNormalizedCrossCorrelationLoss")
-                self.loss_fn = LocalNormalizedCrossCorrelationLoss(kernel_type=cc_kernel_type, spatial_dims=self.dims,
-                                                                   kernel_size=cc_kernel_size, reduction=reduction, **loss_params)
+                self.loss_fn = LocalNormalizedCrossCorrelationLoss(spatial_dims=self.dims,
+                                    kernel_size=cc_kernel_size, reduction=reduction, **cc_params)
         elif loss_type == 'lite_lncc':
             try:
                 from fireants.losses.lite_lncc_backend import LiteLNCCLoss

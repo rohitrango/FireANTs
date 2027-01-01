@@ -4,7 +4,7 @@ import torch
 
 ffo = pytest.importorskip('fireants_fused_ops')
 from fireants.losses.fusedcc import FusedLocalNormalizedCrossCorrelationLoss as Loss
-from scripts.benchmark_tiled_fusedcc import comparison_backend
+from fireants.losses.untiled_fusedcc import UntiledLocalNormalizedCrossCorrelationLoss as UntiledLoss
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or not hasattr(ffo, 'cc_tiled_forward'),
@@ -38,10 +38,10 @@ def compare(p, t, dim, k, kind, ants, reduction='mean', gradients='both', **opti
         # A size-one Gaussian has the same taps as a box, whereas its legacy
         # Gaussian tap builder rejects nonpositive truncation.
         reference_kind = 'rectangular' if k == 1 and not tiled else kind
-        with comparison_backend(tiled):
-            value = Loss(dim, kernel_size=k, kernel_type=reference_kind,
-                         use_ants_gradient=ants, reduction=reduction, **options)(a, b)
-            value.backward(upstream)
+        loss_class = Loss if tiled else UntiledLoss
+        value = loss_class(dim, kernel_size=k, kernel_type=reference_kind,
+                           use_ants_gradient=ants, reduction=reduction, **options)(a, b)
+        value.backward(upstream)
         results.append((value.detach(), a.grad, b.grad))
     low = p.dtype != torch.float32
     for old, new in zip(*results):
@@ -135,9 +135,8 @@ def test_runtime_window_current_stream():
     stream.synchronize()
     reference_p = p.detach().clone().requires_grad_()
     reference_t = t.detach().clone().requires_grad_()
-    with comparison_backend(False):
-        reference = Loss(3, kernel_size=33, kernel_type='gaussian', use_ants_gradient=False)(reference_p, reference_t)
-        reference.backward()
+    reference = UntiledLoss(3, kernel_size=33, kernel_type='gaussian', use_ants_gradient=False)(reference_p, reference_t)
+    reference.backward()
     for actual, expected in zip(result, (reference.detach(), reference_p.grad, reference_t.grad)):
         torch.testing.assert_close(actual, expected, rtol=5e-4, atol=2e-6)
 

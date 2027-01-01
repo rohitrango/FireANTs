@@ -173,9 +173,11 @@ python -m scripts.benchmark_tiled_registration \
 ```
 
 The loss benchmark reports forward/backward CUDA times and peak allocated memory
-above its live-input baseline. The registration benchmark compares all official
-validation pairs using identical Adam schedules; it measures optimization peak
-memory before label evaluation.
+above its live-input baseline. Both benchmarks record the actual selected backend,
+including automatic fallback. The registration benchmark compares all official
+validation pairs using identical Adam schedules and validates saved configuration
+metadata before resuming. It keeps labels on CPU during optimization, captures
+peak memory before evaluation, and frees GPU label copies after each evaluation.
 
 See [workstation validation results](tiled_fusedcc_results.md) for measured speed,
 memory, and OASIS Dice comparisons.

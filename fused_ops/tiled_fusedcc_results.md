@@ -8,10 +8,10 @@ One existing OASIS validation pair, 192 × 224 × 160, batch/channel size 1. Fiv
 
 | Window | Rectangular filtered (ms) | Gaussian filtered (ms) | Rectangular ANTs (ms) | Gaussian ANTs (ms) |
 | --- | --- | --- | --- | --- |
-| 3 | 3.301 → 0.688 (4.80×) | 3.556 → 0.699 (5.09×) | 2.129 → 0.550 (3.87×) | 2.351 → 0.555 (4.24×) |
-| 5 | 3.661 → 1.010 (3.63×) | 3.870 → 1.008 (3.84×) | 2.357 → 0.621 (3.80×) | 2.544 → 0.622 (4.09×) |
-| 7 | 4.100 → 1.672 (2.45×) | 4.318 → 1.643 (2.63×) | 2.499 → 0.827 (3.02×) | 2.773 → 0.812 (3.42×) |
-| 9 | 4.564 → 3.142 (1.45×) | 4.676 → 3.131 (1.49×) | 2.790 → 1.327 (2.10×) | 3.009 → 1.286 (2.34×) |
+| 3 | 3.405 → 0.698 (4.88×) | 3.576 → 0.710 (5.04×) | 2.145 → 0.556 (3.86×) | 2.354 → 0.554 (4.25×) |
+| 5 | 3.774 → 1.022 (3.69×) | 3.985 → 1.042 (3.82×) | 2.338 → 0.627 (3.73×) | 2.625 → 0.627 (4.19×) |
+| 7 | 4.304 → 1.789 (2.41×) | 4.421 → 1.735 (2.55×) | 2.708 → 0.821 (3.30×) | 2.869 → 0.823 (3.49×) |
+| 9 | 4.944 → 3.198 (1.55×) | 4.970 → 3.175 (1.57×) | 2.846 → 1.397 (2.04×) | 3.102 → 1.304 (2.38×) |
 
 Maximum loss difference versus the existing path: 1.19e-07. Prediction gradients matched exactly in this measurement, including the window-11 fallback. Both input gradients also matched exactly in the separate native-volume benchmark for windows 3/5/7/9.
 
@@ -23,12 +23,12 @@ All 19 official OASIS `registration_val` pairs, window 7. Each pair runs both pa
 
 | Window / gradient | Existing Dice | Tiled Dice | Existing seconds | Tiled seconds | Speedup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| rectangular / filtered | 0.793832 | 0.793832 | 1.281 | 1.024 | 1.25× |
-| rectangular / ANTs | 0.787306 | 0.787306 | 1.149 | 0.956 | 1.20× |
-| gaussian / filtered | 0.793383 | 0.793383 | 1.342 | 1.036 | 1.30× |
-| gaussian / ANTs | 0.784257 | 0.784257 | 1.217 | 0.959 | 1.27× |
+| rectangular / filtered | 0.793832 | 0.793832 | 1.337 | 1.063 | 1.26× |
+| rectangular / ANTs | 0.787306 | 0.787306 | 1.193 | 0.999 | 1.19× |
+| gaussian / filtered | 0.793383 | 0.793383 | 1.392 | 1.077 | 1.29× |
+| gaussian / ANTs | 0.784257 | 0.784257 | 1.258 | 0.993 | 1.27× |
 
-Every paired Dice result was identical in these runs. Peak allocated memory is reset immediately before `optimize()` and read before label evaluation. Overall registration peak was essentially unchanged: about **691.4 MiB**, with one existing-path first-run peak of 692.1 MiB. The optimizer determines this peak, so the loss-kernel memory reduction does not translate to the same end-to-end reduction.
+Every paired Dice result was identical in these fresh runs and also matched the previous 152 results exactly. Peak allocated memory is reset immediately before `optimize()` and read before evaluation. Both label volumes stay on CPU during optimization; GPU label copies are freed after each evaluation. Overall registration peak is **638.9 MiB for both paths**, determined by optimizer allocations. The earlier 691.4 MiB figure included 52.5 MiB of evaluation-only labels and is superseded by this measurement. The loss-kernel memory reduction does not translate to the same end-to-end reduction.
 
 ## Correctness coverage
 
@@ -38,3 +38,13 @@ Native OASIS accuracy above covers FP32 at window 7. Reduced-precision correctne
 
 The system Compute Sanitizer (2022.4.1) could not instrument the Python/CUDA process
 (it exited before the first instrumented API call), so no sanitizer validation is claimed.
+
+## Review fixes and verification
+
+The tiled forward now preserves NaNs through the same comparison-based clamp as the existing kernel, and reduction names retain case-insensitive compatibility. Shared launch geometry validates all three device grid limits, duplicated moment accumulation uses one inline helper, unused declarations are removed, and dynamic shared-memory opt-in is requested only when needed.
+
+The benchmark reference uses a plain function instead of a Mock, avoiding retention of per-iteration image tensors and their graphs. Both benchmarks record the actual selected backend. Registration resumes validate dataset/configuration and source hashes before accepting existing results or writing metadata.
+
+All **412 existing focused/regression tests passed without changing any unit-test files**. In separate temporary checks, 48 parity cases covered mixed/uppercase reductions, rectangular/Gaussian windows, 2D/3D, both gradient modes, and NaN propagation in forward and backward. The single-NaN 3D case now produces 27 NaN outputs on both paths. Metadata rejection checks preserve existing files, and a weak-reference check confirms that the benchmark does not retain image/graph arguments.
+
+The existing test suite's capability assertions remain unchanged, per request; tiled-only cases still assume a test GPU with sufficient shared memory. Production dispatch retains its resource-aware fallback.

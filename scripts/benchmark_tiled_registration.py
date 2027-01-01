@@ -18,7 +18,7 @@ from torch.nn import functional as F
 from fireants.io.image import Image, BatchedImages
 from fireants.losses.fusedcc import FusedLocalNormalizedCrossCorrelationLoss
 from fireants.registration.greedy import GreedyRegistration
-from scripts.benchmark_tiled_fusedcc import comparison_backend
+from scripts.benchmark_tiled_fusedcc import comparison_backend, selected_backend
 
 
 def dice(fixed, moved):
@@ -46,14 +46,29 @@ def main():
     torch.backends.cudnn.benchmark = False
     manifest = args.dataset/'OASIS_dataset.json'
     pairs = json.loads(manifest.read_text())['registration_val']
-    metadata = dict(gpu=torch.cuda.get_device_name(), torch=torch.__version__,
+    source_root = Path(__file__).resolve().parents[1]
+    metadata = dict(schema_version=2, gpu=torch.cuda.get_device_name(), torch=torch.__version__,
+                    dataset=str(args.dataset.resolve()), part=args.part, parts=args.parts, seed=17,
+                    compose_n=1, scaledown=True,
                     dtype='float32', scales=[4, 2, 1], iterations=[200, 100, 50],
                     lr=.25, beta1=.1, beta2=.99, kernel_sizes=args.kernels,
                     smooth_grad_sigma=1., smooth_warp_sigma=.25,
                     smooth_nr=1e-5, smooth_dr=1e-5, sigma=1.5,
-                    memory='peak allocated during optimize only; before evaluation',
-                    manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest())
-    args.output.with_suffix('.metadata.json').write_text(json.dumps(metadata, indent=2)+'\n')
+                    memory='peak allocated during optimize only; evaluation labels stay on CPU',
+                    manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
+                    benchmark_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                    implementation_sha256=hashlib.sha256(b''.join(
+                        (source_root/path).read_bytes() for path in (
+                            'fireants/losses/fusedcc.py', 'fused_ops/src/TiledCrossCorrelation.cu',
+                            'scripts/benchmark_tiled_fusedcc.py'))).hexdigest())
+    metadata_path = args.output.with_suffix('.metadata.json')
+    if metadata_path.exists():
+        if json.loads(metadata_path.read_text()) != metadata:
+            raise ValueError('Saved benchmark metadata differs; use a new output path')
+    elif args.output.exists() and args.output.stat().st_size:
+        raise ValueError('Existing results have no metadata; use a new output path')
+    else:
+        metadata_path.write_text(json.dumps(metadata, indent=2)+'\n')
     completed = {json.loads(line)['uid'] for line in args.output.read_text().splitlines()} if args.output.exists() else set()
     # Warm losses and cuDNN shapes before recording optimization times.
     for k in args.kernels:
@@ -73,8 +88,8 @@ def main():
             continue
         itk = {key: sitk.ReadImage(str(args.dataset/pair[key])) for key in ('fixed', 'moving')}
         images = {key: BatchedImages([Image(value, device='cuda', dtype=torch.float32)]) for key, value in itk.items()}
-        labels = {key: torch.from_numpy(sitk.GetArrayFromImage(sitk.ReadImage(
-            str(args.dataset/'labelsTr'/Path(pair[key]).name))).astype(np.float32))[None, None].cuda()
+        labels_cpu = {key: torch.from_numpy(sitk.GetArrayFromImage(sitk.ReadImage(
+            str(args.dataset/'labelsTr'/Path(pair[key]).name))).astype(np.float32))[None, None]
             for key in ('fixed', 'moving')}
         for k in args.kernels:
             for kind in ('rectangular', 'gaussian'):
@@ -93,27 +108,29 @@ def main():
                             optimizer_params=dict(beta1=.1, beta2=.99, scaledown=True, compose_n=1),
                             smooth_grad_sigma=1., smooth_warp_sigma=.25, progress_bar=False,
                             blur=True, max_tolerance_iters=201, dtype=torch.float32)
-                        torch.cuda.synchronize()
-                        torch.cuda.reset_peak_memory_stats()
-                        start = time.perf_counter()
                         with comparison_backend(tiled):
+                            backend = selected_backend(images['fixed'](), k, False, ants)
+                            torch.cuda.synchronize()
+                            torch.cuda.reset_peak_memory_stats()
+                            start = time.perf_counter()
                             registration.optimize()
-                        torch.cuda.synchronize()
-                        seconds = time.perf_counter()-start
-                        peak = torch.cuda.max_memory_allocated()
+                            torch.cuda.synchronize()
+                            seconds = time.perf_counter()-start
+                            peak = torch.cuda.max_memory_allocated()
                         with torch.no_grad():
+                            labels = {key: value.cuda() for key, value in labels_cpu.items()}
                             params = registration.get_warp_parameters(images['fixed'], images['moving'])
                             grid = F.affine_grid(params['affine'], labels['fixed'].shape, align_corners=True)+params['grid']
                             moved = F.grid_sample(labels['moving'], grid, mode='nearest', align_corners=True)
                             score = dice(labels['fixed'], moved)
                         row = dict(uid=uid, pair_index=index, kernel_size=k, kind=kind,
-                                   ants_gradient=ants, tiled=tiled, dice=score,
+                                   ants_gradient=ants, tiled=tiled, backend=backend, dice=score,
                                    optimize_seconds=seconds, peak_allocated_bytes=peak)
                         with args.output.open('a') as stream:
                             stream.write(json.dumps(row, allow_nan=False)+'\n')
                         print(json.dumps(row), flush=True)
-                        del registration, loss, params, grid, moved
-        del images, labels, itk
+                        del registration, loss, params, grid, moved, labels
+        del images, labels_cpu, itk
 
 
 if __name__ == '__main__':

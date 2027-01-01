@@ -124,3 +124,83 @@ If you use the fused CUDA kernels in your research, please cite the paper
   year={2025}
 }
 ```
+
+### Tiled local cross correlation
+
+`FusedLocalNormalizedCrossCorrelationLoss` automatically uses tiled CUDA filtering
+for **any positive odd window size**, including rectangular and Gaussian windows.
+The existing single-block implementation remains the fast path for sizes 3/5/7/9
+when device resources permit. Other windows stream separable filtering inside a
+fused tile kernel, using bounded strip workspace rather than full-volume
+intermediates. Window size and Gaussian sigma retain their existing meanings.
+
+```python
+from fireants.losses.fusedcc import FusedLocalNormalizedCrossCorrelationLoss
+
+loss = FusedLocalNormalizedCrossCorrelationLoss(
+    spatial_dims=3, kernel_size=21, kernel_type="gaussian",
+    sigma=1.5, use_ants_gradient=True,
+)
+value = loss(prediction, target)
+value.backward()
+```
+
+The registration names are explicit:
+
+```python
+# Default: automatically selected tiled kernels.
+registration = GreedyRegistration(..., loss_type="fusedcc", cc_kernel_size=21,
+                                  cc_kernel_type="gaussian")
+# Original convolution implementation, explicitly selected.
+registration = GreedyRegistration(..., loss_type="untiled_fusedcc", cc_kernel_size=21,
+                                  cc_kernel_type="gaussian")
+```
+
+The corresponding masked names are `masked_fusedcc` and `masked_untiled_fusedcc`.
+For direct use, import `FusedLocalNormalizedCrossCorrelationLoss` from
+`fireants.losses.fusedcc`, or `UntiledLocalNormalizedCrossCorrelationLoss` from
+`fireants.losses.untiled_fusedcc`. Both accept the same configuration. Registration
+honors `cc_kernel_type` for either name; an explicit `loss_params['kernel_type']`
+continues to take precedence.
+
+Both paths support 2D/3D, FP32/BF16/FP16 inputs, gradients for either or both images,
+all reductions, masked losses, the existing ANTs approximation (`True`), and
+filtered backward (`False`). Backend selection is automatic; there is no separate
+mode or constructor option. FP64, older compiled extensions without suitable
+kernels, or unsupported device/indexing resources retain the existing path.
+Rebuild `fireants_fused_ops` to enable the new kernels.
+
+Axis filtering preserves the existing slow-to-fast order, zero padding, moment
+products, intermediate dtype rounding, normalization, regularization, and backward
+formulas. Gaussian taps are constructed directly at the requested odd width,
+including width one, without changing sigma with window size. FP32 loss inputs
+remain recommended in low-variance images; reduced-precision inputs retain the
+existing fusedcc numerical limitations.
+
+The five local moments are consumed inside the forward kernel. Autograd saves
+three FP32 backward fields for one differentiated image, or five for both images,
+instead of saving the five moment volumes. FP32 inputs cache reduction-scaled
+adjoints; BF16/FP16 inputs cache factors so upstream scaling retains its original
+rounding. General-window filtering uses bounded strip workspace (normally at most
+16 MiB; a single strip can exceed this for exceptionally wide windows), reused
+across tiles. Backward reads the cached fields without modifying them, including
+with `retain_graph=True`; ANTs backward is pointwise. This compact-state design
+reduces FP32 loss memory but does not guarantee smaller saved state for BF16/FP16.
+Total optimization timing, measured separately from evaluation, is reported below.
+
+```sh
+python -m pytest tests/test_arbitrary_tiled_fusedcc.py -q
+python -m scripts.benchmark_tiled_fusedcc \
+    --kernels 3 7 11 15 21 31 63 --output /tmp/arbitrary-fusedcc.json
+python -m scripts.benchmark_tiled_registration \
+    --dataset /path/to/OASIS --kernels 15 \
+    --output /tmp/arbitrary-registration.jsonl
+```
+
+Benchmarks record the actual selected backend. The registration benchmark
+validates saved metadata before resuming, keeps segmentation labels on CPU during
+optimization, and captures peak allocation before evaluation.
+
+This implementation supersedes PR #123. Current default/untiled comparisons and
+test status are in the [validation report](arbitrary_tiled_fusedcc_results.md).
+The earlier [small-window results](tiled_fusedcc_results.md) are retained as history.

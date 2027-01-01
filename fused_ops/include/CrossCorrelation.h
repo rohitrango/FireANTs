@@ -22,6 +22,13 @@ enum class Reduction {
     NONE
 };
 
+bool cc_tiled_supported(torch::Tensor input, int64_t kernel_size, bool both_gradients, bool ants_gradient);
+std::vector<torch::Tensor> cc_tiled_forward(torch::Tensor input, torch::Tensor target, torch::Tensor weights,
+    Reduction reduction, float nr, float dr, bool both_gradients, bool ants_gradient);
+std::vector<torch::Tensor> cc_tiled_backward(torch::Tensor stats, torch::Tensor input, torch::Tensor target,
+    torch::Tensor weights, torch::Tensor grad_output, Reduction reduction, float dr,
+    bool ants_gradient, bool need_input, bool need_target);
+
 torch::Tensor create_intermediates(torch::Tensor input_img, torch::Tensor target_img, torch::Tensor intermediates);
 
 torch::Tensor cc3d_fwd_interm_v1(torch::Tensor intermediates, int64_t kernel_volume, Reduction reduction, float nr, float dr);

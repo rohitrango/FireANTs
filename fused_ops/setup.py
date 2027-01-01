@@ -31,6 +31,7 @@ setup(
             sources=[
                 'src/src.cpp',
                 'src/CrossCorrelation.cu',  
+                'src/TiledCrossCorrelation.cu',
                 'src/FusedGridSampler.cu',
                 'src/FusedGridSamplerGenericLabel.cu',
                 'src/FusedGridComposer.cu',

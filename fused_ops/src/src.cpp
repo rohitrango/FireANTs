@@ -37,7 +37,12 @@ PYBIND11_MODULE(fireants_fused_ops, m) {
             .value("BSPLINE", KernelType::BSPLINE)
             .value("DELTA", KernelType::DELTA).export_values();
 
+    // Compact tiled state is opaque to autograd: 3/5 FP32 backward factors.
+    m.attr("cc_tiled_state_version") = 2;
     // cross-correlation forward
+    m.def("cc_tiled_supported", &cc_tiled_supported, "Check tiled LNCC dtype/window/device support");
+    m.def("cc_tiled_forward", &cc_tiled_forward, "Tiled LNCC forward with compact FP32 backward factors");
+    m.def("cc_tiled_backward", &cc_tiled_backward, "Tiled LNCC exact/ANTs backward");
     m.def("cc3d_fwd_interm_v1", &cc3d_fwd_interm_v1, "Forward pass of cross-correlation given intermediates", 
     py::arg("intermediates"), py::arg("kernel_volume"), py::arg("reduction") = Reduction::MEAN, py::arg("nr") = 0.0, py::arg("dr") = 1e-5);
 

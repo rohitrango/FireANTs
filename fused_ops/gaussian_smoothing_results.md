@@ -1,6 +1,6 @@
 # Three-way CC comparison with fused Gaussian smoothing
 
-The previous multi-pass tiled implementation is restored on `feat/arbitrary-tiled-fusedcc` (PR #124). Compact tiled CC is preserved separately on `feat/compact-tiled-fusedcc`. Both branches include exactly the same fused field-smoothing kernel and integration. `fusedcc` selects the corresponding branch's tiled implementation; `untiled_fusedcc` retains the original CC implementation. No new loss mode is introduced.
+PR #124 makes compact tiled CC the default `fusedcc`, retaining the original `untiled_fusedcc`. PR #125 adds fused Gaussian field smoothing on top. The previous multi-pass tiled implementation is retained in these measurements as a historical comparison (commit `7adb4b4`). No new loss mode is introduced.
 
 ## Total optimization time, peak allocation, and Dice
 
@@ -21,7 +21,7 @@ Every individual Dice result is identical across all six configurations; agreeme
 
 Fused smoothing reduces previous-tiled optimization time by **53.8%** and compact-tiled time by **53.2%** relative to their own convolution-smoothing baselines. With fused smoothing, previous tiled is the fastest measured pooled configuration. Compact tiled takes **3.2% more time**, while using **20.7% less peak memory** than previous tiled.
 
-The previous tiled branch remains the default for the requested runtime priority. Compact tiling is now a useful memory alternative: overall peak is **24.7% lower** than its original baseline. Runtime differences vary by CC gradient mode, as the detailed table shows.
+Compact tiled CC plus fused smoothing is selected as the default tradeoff: approximately 21% lower peak memory than previous tiled for approximately 3% more optimization time. Its overall peak is **24.7% lower** than its original baseline. Runtime differences vary by CC gradient mode, as the detailed table shows.
 
 ## Per-configuration results
 
@@ -53,7 +53,7 @@ The previous tiled CUDA kernel and Python autograd wrapper are identical to comm
 - Existing numerical tolerances are unchanged. Tests also cover CC modes, masks, registration routes, retained graphs, fallback, and optimizer reference-cycle regressions, including SyN.
 - Native OASIS registration Dice above covers FP32. Reduced-precision correctness is tested with synthetic inputs; no BF16 OASIS accuracy result is claimed here.
 
-Use the normal extension build (`MAX_JOBS=2`; node-local build/cache/output directories) on each branch. Baseline measurements use commits `099899b` (previous) and `f58bd9e` (compact), before fused smoothing. Updated benchmark metadata records the compiled extension hash, smoothing capability, CC state version, and relevant source/dataset hashes so incompatible output files cannot be resumed accidentally.
+Use the normal extension build (`MAX_JOBS=2`; node-local build/cache/output directories) for the corresponding implementation. Baseline measurements use commits `099899b` (previous) and `f58bd9e` (compact), before fused smoothing. Updated benchmark metadata records the compiled extension hash, smoothing capability, CC state version, and relevant source/dataset hashes so incompatible output files cannot be resumed accidentally.
 
 ```sh
 # On each branch, select that branch's matching compiled extension in PYTHONPATH.

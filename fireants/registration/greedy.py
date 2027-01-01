@@ -27,6 +27,7 @@ from fireants.io.image import BatchedImages, FakeBatchedImages
 from fireants.registration.abstract import AbstractRegistration
 from fireants.registration.deformation.svf import StationaryVelocity
 from fireants.registration.deformation.compositive import CompositiveWarp
+from fireants.registration.optimizers.adam import validate_adam_moment_scale
 from fireants.utils.field_smoothing import smooth_field
 from fireants.losses.cc import gaussian_1d, separable_filtering
 from fireants.utils.imageutils import downsample
@@ -111,6 +112,10 @@ class GreedyRegistration(AbstractRegistration, DeformableMixin):
                          loss_params=loss_params,
                          cc_kernel_size=cc_kernel_size, reduction=reduction,
                          tolerance=tolerance, max_tolerance_iters=max_tolerance_iters, **kwargs)
+        if 'adam_moment_scale' in optimizer_params:
+            validate_adam_moment_scale(optimizer_params['adam_moment_scale'], self.scales)
+            if optimizer.lower() != 'adam' or deformation_type != 'compositive':
+                raise ValueError("adam_moment_scale is supported by compositive Adam optimization")
         self.dims = fixed_images.dims
         self.blur = blur
         self.reduction = reduction

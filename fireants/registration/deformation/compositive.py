@@ -88,6 +88,7 @@ class CompositiveWarp(nn.Module, AbstractDeformation):
         if optimizer == 'sgd':
             self.optimizer = WarpSGD(self.warp, lr=optimizer_lr, dtype=dtype, **oparams)
         elif optimizer == 'adam':
+            oparams['reference_size'] = tuple(fixed_images.shape[2:])
             self.optimizer = WarpAdam(self.warp, lr=optimizer_lr, dtype=dtype, **oparams)
         elif optimizer == 'levenberg':
             self.optimizer = WarpLevenbergMarquardt(self.warp, lr=optimizer_lr, dtype=dtype, **oparams)

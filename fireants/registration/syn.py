@@ -24,6 +24,7 @@ from torch.nn import functional as F
 from fireants.utils.globals import MIN_IMG_SIZE
 from fireants.registration.abstract import AbstractRegistration
 from fireants.registration.deformation.compositive import CompositiveWarp
+from fireants.registration.optimizers.adam import validate_adam_moment_scale
 from fireants.registration.deformation.svf import StationaryVelocity
 from fireants.utils.field_smoothing import smooth_field
 from fireants.losses.cc import gaussian_1d, separable_filtering
@@ -103,6 +104,10 @@ class SyNRegistration(AbstractRegistration, DeformableMixin):
                          loss_params=loss_params,
                          loss_type=loss_type, mi_kernel_type=mi_kernel_type, cc_kernel_type=cc_kernel_type, custom_loss=custom_loss, cc_kernel_size=cc_kernel_size,
                          tolerance=tolerance, max_tolerance_iters=max_tolerance_iters, **kwargs)
+        if 'adam_moment_scale' in optimizer_params:
+            validate_adam_moment_scale(optimizer_params['adam_moment_scale'], self.scales)
+            if optimizer.lower() != 'adam' or deformation_type != 'compositive':
+                raise ValueError("adam_moment_scale is supported by compositive Adam optimization")
         self.dims = fixed_images.dims
         self.blur = blur
         self.reduction = reduction

@@ -1,0 +1,117 @@
+"""Compare tiled/legacy fusedcc registration on an existing OASIS validation set.
+
+Labels are used only for evaluation, after optimization peak memory is captured.
+Run separate --part shards with separate CUDA_VISIBLE_DEVICES and output paths.
+"""
+import argparse
+import gc
+import hashlib
+import json
+from pathlib import Path
+import time
+
+import numpy as np
+import SimpleITK as sitk
+import torch
+from torch.nn import functional as F
+
+from fireants.io.image import Image, BatchedImages
+from fireants.losses.fusedcc import FusedLocalNormalizedCrossCorrelationLoss
+from fireants.registration.greedy import GreedyRegistration
+
+
+def dice(fixed, moved):
+    counts = torch.bincount((fixed.long()*36+moved.long()).flatten(),
+                            minlength=36*36).reshape(36, 36)
+    denominator = counts.sum(0)+counts.sum(1)
+    assert torch.all(denominator[1:] > 0), 'expected foreground labels 1..35'
+    return (2*counts.diag()[1:]/denominator[1:]).mean().item()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--dataset', type=Path, required=True)
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--part', type=int, default=0)
+    parser.add_argument('--parts', type=int, default=1)
+    parser.add_argument('--kernels', type=int, nargs='+', default=[7])
+    args = parser.parse_args()
+    assert 0 <= args.part < args.parts
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    torch.set_num_threads(2)
+    sitk.ProcessObject.SetGlobalDefaultNumberOfThreads(2)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cudnn.benchmark = False
+    manifest = args.dataset/'OASIS_dataset.json'
+    pairs = json.loads(manifest.read_text())['registration_val']
+    metadata = dict(gpu=torch.cuda.get_device_name(), torch=torch.__version__,
+                    dtype='float32', scales=[4, 2, 1], iterations=[200, 100, 50],
+                    lr=.25, beta1=.1, beta2=.99, kernel_sizes=args.kernels,
+                    smooth_grad_sigma=1., smooth_warp_sigma=.25,
+                    smooth_nr=1e-5, smooth_dr=1e-5, sigma=1.5,
+                    memory='peak allocated during optimize only; before evaluation',
+                    manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest())
+    args.output.with_suffix('.metadata.json').write_text(json.dumps(metadata, indent=2)+'\n')
+    completed = {json.loads(line)['uid'] for line in args.output.read_text().splitlines()} if args.output.exists() else set()
+    # Warm losses and cuDNN shapes before recording optimization times.
+    for k in args.kernels:
+        for kind in ('rectangular', 'gaussian'):
+            for ants in (False, True):
+                for tiled in (False, True):
+                    for scale in (4, 2, 1):
+                        p = torch.rand(1, 1, 192//scale, 224//scale, 160//scale, device='cuda', requires_grad=True)
+                        t = torch.rand_like(p)
+                        loss = FusedLocalNormalizedCrossCorrelationLoss(3, kernel_size=k, kernel_type=kind,
+                            use_ants_gradient=ants, use_tiled=tiled)(p, t)
+                        loss.backward()
+                        del p, t, loss
+    for index, pair in enumerate(pairs):
+        if index % args.parts != args.part:
+            continue
+        itk = {key: sitk.ReadImage(str(args.dataset/pair[key])) for key in ('fixed', 'moving')}
+        images = {key: BatchedImages([Image(value, device='cuda', dtype=torch.float32)]) for key, value in itk.items()}
+        labels = {key: torch.from_numpy(sitk.GetArrayFromImage(sitk.ReadImage(
+            str(args.dataset/'labelsTr'/Path(pair[key]).name))).astype(np.float32))[None, None].cuda()
+            for key in ('fixed', 'moving')}
+        for k in args.kernels:
+            for kind in ('rectangular', 'gaussian'):
+                for ants in (False, True):
+                    for tiled in (False, True):
+                        uid = f'{index}:{k}:{kind}:{ants}:{tiled}'
+                        if uid in completed:
+                            continue
+                        gc.collect()
+                        torch.manual_seed(17)
+                        loss = FusedLocalNormalizedCrossCorrelationLoss(3, kernel_size=k, kernel_type=kind,
+                            use_ants_gradient=ants, use_tiled=tiled)
+                        registration = GreedyRegistration([4, 2, 1], [200, 100, 50],
+                            images['fixed'], images['moving'], loss_type='custom', custom_loss=loss,
+                            optimizer='Adam', optimizer_lr=.25,
+                            optimizer_params=dict(beta1=.1, beta2=.99, scaledown=True, compose_n=1),
+                            smooth_grad_sigma=1., smooth_warp_sigma=.25, progress_bar=False,
+                            blur=True, max_tolerance_iters=201, dtype=torch.float32)
+                        torch.cuda.synchronize()
+                        torch.cuda.reset_peak_memory_stats()
+                        start = time.perf_counter()
+                        registration.optimize()
+                        torch.cuda.synchronize()
+                        seconds = time.perf_counter()-start
+                        peak = torch.cuda.max_memory_allocated()
+                        with torch.no_grad():
+                            params = registration.get_warp_parameters(images['fixed'], images['moving'])
+                            grid = F.affine_grid(params['affine'], labels['fixed'].shape, align_corners=True)+params['grid']
+                            moved = F.grid_sample(labels['moving'], grid, mode='nearest', align_corners=True)
+                            score = dice(labels['fixed'], moved)
+                        row = dict(uid=uid, pair_index=index, kernel_size=k, kind=kind,
+                                   ants_gradient=ants, tiled=tiled, dice=score,
+                                   optimize_seconds=seconds, peak_allocated_bytes=peak)
+                        with args.output.open('a') as stream:
+                            stream.write(json.dumps(row, allow_nan=False)+'\n')
+                        print(json.dumps(row), flush=True)
+                        del registration, loss, params, grid, moved
+        del images, labels, itk
+
+
+if __name__ == '__main__':
+    main()

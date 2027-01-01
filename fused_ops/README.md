@@ -124,3 +124,56 @@ If you use the fused CUDA kernels in your research, please cite the paper
   year={2025}
 }
 ```
+
+### Tiled local cross correlation
+
+`FusedLocalNormalizedCrossCorrelationLoss` uses shared-memory tiled CUDA filtering
+by default for window sizes **3, 5, 7, and 9**. Windows **11 and larger** retain
+the existing convolution implementation. Both paths support rectangular and
+Gaussian windows, the existing ANTs gradient approximation
+(`use_ants_gradient=True`), and the filtered backward (`False`). Tiling supports
+2D/3D, gradients for either or both images, all reductions, and masked losses.
+
+```python
+from fireants.losses.fusedcc import FusedLocalNormalizedCrossCorrelationLoss
+
+loss = FusedLocalNormalizedCrossCorrelationLoss(
+    spatial_dims=3, kernel_size=7, kernel_type="gaussian",
+    use_ants_gradient=True, use_tiled=True,
+)
+value = loss(prediction, target)
+value.backward()
+```
+
+Rebuild `fireants_fused_ops` to enable the tiled kernels. An older extension,
+FP64 inputs, or insufficient device shared memory automatically selects the
+existing path. Supported tiled input dtypes are FP32, BF16, and FP16. For example,
+the 3D window-9 backward with both image gradients needs about 90 KiB of shared
+memory per block. Set `use_tiled=False` to force the existing path for comparisons.
+
+The kernels preserve fusedcc's normalization, regularizers, Gaussian taps, and
+backward formulas, including its ANTs approximation. They retain five filtered
+statistics for backward, while removing unfiltered full-volume moment buffers,
+full-volume backward coefficient buffers, and convolution workspaces. Filtering
+uses FP32 arithmetic with input-dtype rounding between axes, as in the existing
+path. Floating-point reduction order can change the final loss slightly. FP32
+loss inputs are recommended for registration, especially in low-variance regions;
+reduced-precision inputs retain the existing numerical limitations.
+
+Reproducible validation commands (with an installed rebuilt extension):
+
+```sh
+python -m pytest tests/test_tiled_fusedcc.py -q
+python -m scripts.benchmark_tiled_fusedcc --output /tmp/tiled-fusedcc.json
+# Read an existing authorized OASIS dataset; no download or image export:
+python -m scripts.benchmark_tiled_registration \
+    --dataset /path/to/OASIS --output /tmp/tiled-registration.jsonl
+```
+
+The loss benchmark reports forward/backward CUDA times and peak allocated memory
+above its live-input baseline. The registration benchmark compares all official
+validation pairs using identical Adam schedules; it measures optimization peak
+memory before label evaluation.
+
+See [workstation validation results](tiled_fusedcc_results.md) for measured speed,
+memory, and OASIS Dice comparisons.

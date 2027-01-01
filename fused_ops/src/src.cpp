@@ -38,6 +38,9 @@ PYBIND11_MODULE(fireants_fused_ops, m) {
             .value("DELTA", KernelType::DELTA).export_values();
 
     // cross-correlation forward
+    m.def("cc_tiled_supported", &cc_tiled_supported, "Check tiled LNCC dtype/window/device support");
+    m.def("cc_tiled_forward", &cc_tiled_forward, "Tiled LNCC forward with legacy fusedcc statistics");
+    m.def("cc_tiled_backward", &cc_tiled_backward, "Tiled LNCC exact/ANTs backward");
     m.def("cc3d_fwd_interm_v1", &cc3d_fwd_interm_v1, "Forward pass of cross-correlation given intermediates", 
     py::arg("intermediates"), py::arg("kernel_volume"), py::arg("reduction") = Reduction::MEAN, py::arg("nr") = 0.0, py::arg("dr") = 1e-5);
 

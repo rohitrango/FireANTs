@@ -127,57 +127,58 @@ If you use the fused CUDA kernels in your research, please cite the paper
 
 ### Tiled local cross correlation
 
-`FusedLocalNormalizedCrossCorrelationLoss` uses shared-memory tiled CUDA filtering
-by default for window sizes **3, 5, 7, and 9**. Windows **11 and larger** retain
-the existing convolution implementation. Both paths support rectangular and
-Gaussian windows, the existing ANTs gradient approximation
-(`use_ants_gradient=True`), and the filtered backward (`False`). Tiling supports
-2D/3D, gradients for either or both images, all reductions, and masked losses.
+`FusedLocalNormalizedCrossCorrelationLoss` automatically uses tiled CUDA filtering
+for **any positive odd window size**, including rectangular and Gaussian windows.
+The existing single-block implementation remains the fast path for sizes 3/5/7/9
+when device resources permit. Other windows use separable axis tiles with 32-tap
+chunks: shared memory stays bounded at about **24.4 KiB per block**, independent
+of window width. Window size and Gaussian sigma retain their existing meanings.
 
 ```python
 from fireants.losses.fusedcc import FusedLocalNormalizedCrossCorrelationLoss
 
 loss = FusedLocalNormalizedCrossCorrelationLoss(
-    spatial_dims=3, kernel_size=7, kernel_type="gaussian",
-    use_ants_gradient=True,
+    spatial_dims=3, kernel_size=21, kernel_type="gaussian",
+    sigma=1.5, use_ants_gradient=True,
 )
 value = loss(prediction, target)
 value.backward()
 ```
 
-Rebuild `fireants_fused_ops` to enable the tiled kernels. An older extension,
-FP64 inputs, or insufficient device shared memory automatically selects the
-existing path. Supported tiled input dtypes are FP32, BF16, and FP16. For example,
-the 3D window-9 backward with both image gradients needs about 90 KiB of shared
-memory per block. Backend selection is automatic; there is no separate mode or
-constructor option. Benchmark scripts disable capability detection only while
-running the legacy reference.
+Both paths support 2D/3D, FP32/BF16/FP16 inputs, gradients for either or both images,
+all reductions, masked losses, the existing ANTs approximation (`True`), and
+filtered backward (`False`). Backend selection is automatic; there is no separate
+mode or constructor option. FP64, older compiled extensions without suitable
+kernels, or unsupported device/indexing resources retain the existing path.
+Rebuild `fireants_fused_ops` to enable the new kernels.
 
-The kernels preserve fusedcc's normalization, regularizers, Gaussian taps, and
-backward formulas, including its ANTs approximation. They retain five filtered
-statistics for backward, while removing unfiltered full-volume moment buffers,
-full-volume backward coefficient buffers, and convolution workspaces. Filtering
-uses FP32 arithmetic with input-dtype rounding between axes, as in the existing
-path. Floating-point reduction order can change the final loss slightly. FP32
-loss inputs are recommended for registration, especially in low-variance regions;
-reduced-precision inputs retain the existing numerical limitations.
+Axis filtering preserves the existing slow-to-fast order, zero padding, moment
+products, intermediate dtype rounding, normalization, regularization, and backward
+formulas. Gaussian taps are constructed directly at the requested odd width,
+including width one, without changing sigma with window size. FP32 loss inputs
+remain recommended in low-variance images; reduced-precision inputs retain the
+existing fusedcc numerical limitations.
 
-Reproducible validation commands (with an installed rebuilt extension):
+The general forward uses one temporary five-statistic buffer in addition to the
+five saved statistics, without convolution workspaces. Filtered backward builds
+coefficients during the first axis pass, retaining only three planes when one
+input needs gradients. In 3D it reuses dead saved statistics after that pass for
+a nonretained backward. `retain_graph=True` preserves statistics using a separate
+temporary buffer, so repeating backward remains valid. ANTs backward is pointwise.
 
 ```sh
-python -m pytest tests/test_tiled_fusedcc.py -q
-python -m scripts.benchmark_tiled_fusedcc --output /tmp/tiled-fusedcc.json
-# Read an existing authorized OASIS dataset; no download or image export:
+python -m pytest tests/test_arbitrary_tiled_fusedcc.py -q
+python -m scripts.benchmark_tiled_fusedcc \
+    --kernels 3 7 11 15 21 31 63 --output /tmp/arbitrary-fusedcc.json
 python -m scripts.benchmark_tiled_registration \
-    --dataset /path/to/OASIS --output /tmp/tiled-registration.jsonl
+    --dataset /path/to/OASIS --kernels 15 \
+    --output /tmp/arbitrary-registration.jsonl
 ```
 
-The loss benchmark reports forward/backward CUDA times and peak allocated memory
-above its live-input baseline. Both benchmarks record the actual selected backend,
-including automatic fallback. The registration benchmark compares all official
-validation pairs using identical Adam schedules and validates saved configuration
-metadata before resuming. It keeps labels on CPU during optimization, captures
-peak memory before evaluation, and frees GPU label copies after each evaluation.
+Benchmarks record the actual selected backend. The registration benchmark
+validates saved metadata before resuming, keeps segmentation labels on CPU during
+optimization, and captures peak allocation before evaluation.
 
-See [workstation validation results](tiled_fusedcc_results.md) for measured speed,
-memory, and OASIS Dice comparisons.
+This work is on a separate branch from PR #123. The earlier small-window
+[validation results](tiled_fusedcc_results.md) describe PR #123; new arbitrary-window
+[measurements and test status](arbitrary_tiled_fusedcc_results.md) are reported separately.

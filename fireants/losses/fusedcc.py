@@ -43,7 +43,7 @@ reduction_table = {
 
 
 class FusedNCCTiled(torch.autograd.Function):
-    """Small-window filtering with the existing fusedcc forward/backward formulas."""
+    """Tiled filtering with the existing fusedcc forward/backward formulas."""
 
     @staticmethod
     def forward(ctx, pred, target, weights, nr, dr, reduction, ants_gradient):
@@ -712,7 +712,7 @@ class FusedLocalNormalizedCrossCorrelationLoss(nn.Module):
         """
         Args:
             spatial_dims: number of spatial dimensions, {``1``, ``2``, ``3``}. Defaults to 3.
-            kernel_size: kernel spatial size, must be odd.
+            kernel_size: positive odd kernel width; tiled filtering supports any size.
             reduction: {``"none"``, ``"mean"``, ``"sum"``}
                 Specifies the reduction to apply to the output. Defaults to ``"mean"``.
                 - ``"none"``: no reduction will be applied.
@@ -735,8 +735,8 @@ class FusedLocalNormalizedCrossCorrelationLoss(nn.Module):
         # keep list if kernel_size is list, else empty list
         self.kernel_size_list = kernel_size if isinstance(kernel_size, (list, tuple)) else None
         self.kernel_size = kernel_size[0] if isinstance(kernel_size, (list, tuple)) else kernel_size
-        if self.kernel_size % 2 == 0:
-            raise ValueError(f"kernel_size must be odd, got {self.kernel_size}")
+        if any(k < 1 or k % 2 == 0 for k in (self.kernel_size_list or [self.kernel_size])):
+            raise ValueError(f"kernel_size must contain positive odd sizes, got {kernel_size}")
 
         # _kernel = look_up_option(kernel_type, kernel_dict)
         kernel_vol = self.kernel_size ** self.ndim
@@ -816,13 +816,15 @@ class FusedLocalNormalizedCrossCorrelationLoss(nn.Module):
                 if self.kernel_type == 'rectangular':
                     weights = torch.ones(self.kernel_size, device=pred.device, dtype=pred.dtype) / self.kernel_size
                 elif self.kernel_type == 'gaussian':
-                    # Use the center of the tap-count rounding interval. The
-                    # legacy edge value can lose two taps for e.g. sigma=.7.
-                    truncated = (self.kernel_size // 2) / self.sigma
-                    weights = gaussian_1d(
-                        torch.tensor(self.sigma, device=pred.device, dtype=pred.dtype),
-                        truncated=truncated, approx='sampled')
-                    assert weights.numel() == self.kernel_size, 'kernel size does not match'
+                    if self.sigma <= 0:
+                        raise ValueError('Gaussian sigma must be positive')
+                    # Explicit coordinates support every odd size, including 1,
+                    # without converting a device sigma to a host scalar.
+                    x = torch.arange(-(self.kernel_size // 2), self.kernel_size // 2 + 1,
+                                     device=pred.device, dtype=pred.dtype)
+                    sigma = torch.as_tensor(self.sigma, device=pred.device, dtype=pred.dtype)
+                    weights = torch.exp(-0.5 / (sigma * sigma) * x**2)
+                    weights = weights / weights.sum()
                 else:
                     raise ValueError(f'Unsupported kernel type: {self.kernel_type}')
                 self._tiled_weights[key] = weights.float().contiguous()
